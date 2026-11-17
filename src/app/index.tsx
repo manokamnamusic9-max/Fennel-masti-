@@ -908,7 +908,7 @@ const FeedLoadingPlaceholder = () => {
   );
 };
 
-const FEED_LOADING_MIN_MS = 6000;
+const FEED_LOADING_MIN_MS = 4000;
 
 const normalizedIdentity = (value: any) =>
   String(value ?? '').trim().replace(/^@+/, '').toLowerCase();
@@ -5695,32 +5695,9 @@ const rotateAnim = useRef(new Animated.Value(0)).current;
 const [selectedFilter, setSelectedFilter] = useState('Normal');
 const [selectedEffect, setSelectedEffect] = useState('None');
 const [profileTabIndex, setProfileTabIndex] = useState(0);
-  const [isProfileTabLoading, setIsProfileTabLoading] = useState(false);
-  const profileTabLoadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    if (profileTabLoadingTimerRef.current) {
-      clearTimeout(profileTabLoadingTimerRef.current);
-      profileTabLoadingTimerRef.current = null;
-    }
-    if (!isProfile) {
-      setIsProfileTabLoading(false);
-      return;
-    }
-
-    setIsProfileTabLoading(true);
-    profileTabLoadingTimerRef.current = setTimeout(() => {
-      setIsProfileTabLoading(false);
-      profileTabLoadingTimerRef.current = null;
-    }, 3000);
-
-    return () => {
-      if (profileTabLoadingTimerRef.current) {
-        clearTimeout(profileTabLoadingTimerRef.current);
-        profileTabLoadingTimerRef.current = null;
-      }
-    };
-  }, [isProfile, profileTabIndex]);
+  const [profileTabsBarWidth, setProfileTabsBarWidth] = useState(0);
+  const isProfileTabLoading = false;
+  const lastProfileHorizontalSwipeAtRef = useRef(0);
   
   const [recordedVideoUri, setRecordedVideoUri] = useState(null);
   const [videoDeleted, setVideoDeleted] = useState(false);
@@ -5739,9 +5716,15 @@ const [profileTabIndex, setProfileTabIndex] = useState(0);
   const tabFlatListRef = useRef(null);
   const followingFeedFlatListRef = useRef(null);
   const feedFlatListRef = useRef(null);
-  const profileTabsFlatListRef = useRef(null);
   const scrollX = useRef(new Animated.Value(width)).current;
   const profileScrollX = useRef(new Animated.Value(0)).current;
+  const profileTabIndexRef = useRef(0);
+  profileTabIndexRef.current = profileTabIndex;
+  const isProfilePagerDraggingRef = useRef(false);
+  const profilePagerDragStartXRef = useRef(0);
+  const profilePagerDragStartIndexRef = useRef(0);
+  const lastProfileWheelSwipeRef = useRef(0);
+  const [profilePagerNode, setProfilePagerNode] = useState<any>(null);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
   const widthRef = useRef(width);
@@ -6027,6 +6010,255 @@ const [profileTabIndex, setProfileTabIndex] = useState(0);
           },
           onPanResponderTerminate: (_evt, gestureState) => {
             finishPagerDrag(gestureState.dx, gestureState.vx);
+          },
+          onPanResponderTerminationRequest: () => false,
+        }),
+  ).current;
+
+  const changeProfileTab = useCallback((index: number, animated = true) => {
+    const clampedIndex = Math.max(0, Math.min(3, Math.round(index)));
+    const targetX = clampedIndex * (widthRef.current || 1);
+    profileTabIndexRef.current = clampedIndex;
+    setProfileTabIndex(clampedIndex);
+    profileScrollX.stopAnimation();
+    if (animated) {
+      Animated.timing(profileScrollX, {
+        toValue: targetX,
+        duration: 240,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: false,
+      }).start();
+    } else {
+      profileScrollX.setValue(targetX);
+    }
+  }, [profileScrollX]);
+
+  useEffect(() => {
+    if (!isProfile || isProfilePagerDraggingRef.current) return;
+    profileScrollX.stopAnimation();
+    profileScrollX.setValue(profileTabIndexRef.current * (width || 1));
+  }, [isProfile, width, profileScrollX]);
+
+  const startProfilePagerDrag = useCallback(() => {
+    isProfilePagerDraggingRef.current = true;
+    profilePagerDragStartIndexRef.current = profileTabIndexRef.current;
+    profileScrollX.stopAnimation((val) => {
+      profilePagerDragStartXRef.current = Number.isFinite(val)
+        ? val
+        : profileTabIndexRef.current * (widthRef.current || 1);
+    });
+  }, [profileScrollX]);
+
+  const moveProfilePagerDrag = useCallback((dx: number) => {
+    const w = widthRef.current || 1;
+    const minX = Math.max(0, (profilePagerDragStartIndexRef.current - 1) * w);
+    const maxX = Math.min(w * 3, (profilePagerDragStartIndexRef.current + 1) * w);
+    const nextX = Math.max(minX, Math.min(maxX, profilePagerDragStartXRef.current - dx));
+    profileScrollX.setValue(nextX);
+    const crossedIdx = Math.max(0, Math.min(3, Math.round(nextX / w)));
+    if (crossedIdx !== profileTabIndexRef.current) {
+      profileTabIndexRef.current = crossedIdx;
+      setProfileTabIndex(crossedIdx);
+    }
+  }, [profileScrollX]);
+
+  const finishProfilePagerDrag = useCallback((dx: number, vx: number) => {
+    isProfilePagerDraggingRef.current = false;
+    lastProfileHorizontalSwipeAtRef.current = Date.now();
+    const w = widthRef.current || 1;
+    const startIdx = profilePagerDragStartIndexRef.current;
+    let nextIdx = startIdx;
+    if (vx < -0.3 || dx < -w * 0.2) {
+      nextIdx = Math.min(3, startIdx + 1);
+    } else if (vx > 0.3 || dx > w * 0.2) {
+      nextIdx = Math.max(0, startIdx - 1);
+    }
+    changeProfileTab(nextIdx, true);
+  }, [changeProfileTab]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !profilePagerNode || typeof profilePagerNode.addEventListener !== 'function') {
+      return;
+    }
+
+    let activeTouchId: number | null = null;
+    let startX = 0;
+    let startY = 0;
+    let lastX = 0;
+    let lastTime = 0;
+    let vx = 0;
+    let axis: 'horizontal' | 'vertical' | null = null;
+    let trackingMouse = false;
+
+    const findTouch = (list: TouchList, id: number | null) => {
+      if (id === null) return null;
+      for (let i = 0; i < list.length; i += 1) {
+        if (list[i].identifier === id) return list[i];
+      }
+      return null;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        activeTouchId = null;
+        axis = null;
+        return;
+      }
+      const touch = e.touches[0];
+      activeTouchId = touch.identifier;
+      startX = touch.clientX;
+      startY = touch.clientY;
+      lastX = touch.clientX;
+      lastTime = Date.now();
+      vx = 0;
+      axis = null;
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (activeTouchId === null) return;
+      if (e.touches.length !== 1) {
+        if (axis === 'horizontal') {
+          finishProfilePagerDrag(lastX - startX, vx);
+        }
+        activeTouchId = null;
+        axis = null;
+        return;
+      }
+      let touch = findTouch(e.touches, activeTouchId);
+      if (!touch && e.touches.length > 0) {
+        touch = e.touches[0];
+        activeTouchId = touch.identifier;
+      }
+      if (!touch) return;
+      const dx = touch.clientX - startX;
+      const dy = touch.clientY - startY;
+
+      if (axis === null) {
+        if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+          axis = 'vertical';
+          activeTouchId = null;
+          return;
+        }
+        if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+          axis = 'horizontal';
+          startProfilePagerDrag();
+        } else {
+          return;
+        }
+      }
+
+      if (axis === 'horizontal') {
+        if (e.cancelable) e.preventDefault();
+        const now = Date.now();
+        const dt = Math.max(1, now - lastTime);
+        vx = (touch.clientX - lastX) / dt;
+        lastX = touch.clientX;
+        lastTime = now;
+        moveProfilePagerDrag(dx);
+      }
+    };
+
+    const onTouchEndOrCancel = () => {
+      if (axis === 'horizontal') {
+        finishProfilePagerDrag(lastX - startX, vx);
+      }
+      activeTouchId = null;
+      axis = null;
+    };
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      trackingMouse = true;
+      startX = e.clientX;
+      startY = e.clientY;
+      lastX = e.clientX;
+      lastTime = Date.now();
+      vx = 0;
+      axis = null;
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      if (!trackingMouse) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (axis === null) {
+        if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+          axis = 'vertical';
+          trackingMouse = false;
+          return;
+        }
+        if (Math.abs(dx) > 16 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+          axis = 'horizontal';
+          startProfilePagerDrag();
+        } else {
+          return;
+        }
+      }
+      if (axis === 'horizontal') {
+        const now = Date.now();
+        const dt = Math.max(1, now - lastTime);
+        vx = (e.clientX - lastX) / dt;
+        lastX = e.clientX;
+        lastTime = now;
+        moveProfilePagerDrag(dx);
+      }
+    };
+
+    const onMouseUp = () => {
+      if (!trackingMouse) return;
+      if (axis === 'horizontal') {
+        finishProfilePagerDrag(lastX - startX, vx);
+      }
+      trackingMouse = false;
+      axis = null;
+    };
+
+    profilePagerNode.addEventListener('touchstart', onTouchStart, { passive: true });
+    profilePagerNode.addEventListener('touchmove', onTouchMove, { passive: false });
+    profilePagerNode.addEventListener('touchend', onTouchEndOrCancel, { passive: true });
+    profilePagerNode.addEventListener('touchcancel', onTouchEndOrCancel, { passive: true });
+    profilePagerNode.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+
+    return () => {
+      profilePagerNode.removeEventListener('touchstart', onTouchStart);
+      profilePagerNode.removeEventListener('touchmove', onTouchMove);
+      profilePagerNode.removeEventListener('touchend', onTouchEndOrCancel);
+      profilePagerNode.removeEventListener('touchcancel', onTouchEndOrCancel);
+      profilePagerNode.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [finishProfilePagerDrag, moveProfilePagerDrag, profilePagerNode, startProfilePagerDrag]);
+
+  const profilePagerPanResponder = useRef(
+    Platform.OS === 'web'
+      ? { panHandlers: {} }
+      : PanResponder.create({
+          onStartShouldSetPanResponder: () => false,
+          onStartShouldSetPanResponderCapture: () => false,
+          onMoveShouldSetPanResponder: (_evt, gestureState) => {
+            const absDx = Math.abs(gestureState.dx);
+            const absDy = Math.abs(gestureState.dy);
+            return absDx > 14 && absDx > absDy * 1.35;
+          },
+          onMoveShouldSetPanResponderCapture: (_evt, gestureState) => {
+            const absDx = Math.abs(gestureState.dx);
+            const absDy = Math.abs(gestureState.dy);
+            return absDx > 14 && absDx > absDy * 1.35;
+          },
+          onPanResponderGrant: () => {
+            startProfilePagerDrag();
+          },
+          onPanResponderMove: (_evt, gestureState) => {
+            moveProfilePagerDrag(gestureState.dx);
+          },
+          onPanResponderRelease: (_evt, gestureState) => {
+            finishProfilePagerDrag(gestureState.dx, gestureState.vx);
+          },
+          onPanResponderTerminate: (_evt, gestureState) => {
+            finishProfilePagerDrag(gestureState.dx, gestureState.vx);
           },
           onPanResponderTerminationRequest: () => false,
         }),
@@ -11953,12 +12185,16 @@ useEffect(() => {
     // NOTE: global youtube/instagram/facebook state nahi badhate —
     // har user ka data uske apne video object se aata hai (displayUser)
     setIsProfile(true);
-    setProfileTabIndex(0);
-    profileScrollX.setValue(0);
-    profileTabsFlatListRef.current?.scrollToOffset({ offset: 0, animated: false });
+    changeProfileTab(0, false);
   };
 
   const openProfileVideo = useCallback((item: any, profileVideoList: any[]) => {
+    if (
+      isProfilePagerDraggingRef.current ||
+      Date.now() - lastProfileHorizontalSwipeAtRef.current < 280
+    ) {
+      return;
+    }
     const videoIds = profileVideoList.map(video => video.id);
     const index = videoIds.indexOf(item.id);
     if (index === -1) return;
@@ -13694,11 +13930,6 @@ useEffect(() => {
     }, 600);
   }, [activeTab, adsConfig, allowComments, allowHighQuality, allowLikes, allowSaves, allowShares, bio, brandedContent, changeTab, coverFramePosition, currentVideoItem, editedVideoSegments, facebook, followingUsers, instagram, musicVol, name, originalSoundVol, ownFollowers, privacySetting, profileImage, queryClient, recordedVideoUri, savedLinks, saveToDeviceEnabled, selectedCoverUri, selectedSong, shareToInstagram, shareToMessages, shareToSnapchat, showSuccessToast, taggedPeople, uploadTitle, userId, videos, youtube]);
   // ─────────────────────────────────────────────────────────────────────────
-
-  const changeProfileTab = (index) => {
-    setProfileTabIndex(index);
-    profileTabsFlatListRef.current?.scrollToIndex({ index, animated: true });
-  };
 
   const recordMastiBaseShare = async (
     item: any,
@@ -28767,71 +28998,104 @@ setShowCamera(true);
 
     
             <View style={{ backgroundColor: "#111111" }}>
-              <View style={styles.contentTabsBar}>
+              <View
+                style={styles.contentTabsBar}
+                onLayout={(e) => {
+                  const measuredWidth = e?.nativeEvent?.layout?.width;
+                  if (measuredWidth && measuredWidth > 0 && measuredWidth !== profileTabsBarWidth) {
+                    setProfileTabsBarWidth(measuredWidth);
+                  }
+                }}
+              >
                 {profileTabsData.map((tab, index) => (
-                  <TouchableOpacity 
-                    key={tab.key} 
+                  <TouchableOpacity
+                    key={tab.key}
                     style={styles.contentTabItem}
                     onPress={() => changeProfileTab(index)}
                   >
                     <Ionicons
-  name={tab.icon}
-  size={24}
-  color={profileTabIndex === index ? "white" : "#888"}
-/>
-</TouchableOpacity>
-))}
+                      name={tab.icon}
+                      size={24}
+                      color={profileTabIndex === index ? "white" : "#888"}
+                    />
+                  </TouchableOpacity>
+                ))}
 
-<Animated.View
-  style={[
-    styles.profileTabLine,
-    {
-      transform: [
-        {
-          translateX: profileScrollX.interpolate({
-            inputRange: [0, width, width * 2, width * 3],
-            outputRange: [
-              (width / 8) - 20,
-              (width / 8) + (width / 4) - 20,
-              (width / 8) + (width / 2) - 20,
-              (width / 8) + (width * 3 / 4) - 20,
-            ],
-            extrapolate: "clamp",
-          }),
-        },
-      ],
-    },
-  ]}
-/>
+                {(() => {
+                  const tabBarW = profileTabsBarWidth > 0 ? profileTabsBarWidth : width;
+                  const pageW = Math.max(1, width);
+                  return (
+                    <Animated.View
+                      style={[
+                        styles.profileTabLine,
+                        {
+                          transform: [
+                            {
+                              translateX: profileScrollX.interpolate({
+                                inputRange: [0, pageW, pageW * 2, pageW * 3],
+                                outputRange: [
+                                  tabBarW / 8 - 20,
+                                  tabBarW / 8 + tabBarW / 4 - 20,
+                                  tabBarW / 8 + tabBarW / 2 - 20,
+                                  tabBarW / 8 + (tabBarW * 3) / 4 - 20,
+                                ],
+                                extrapolate: "clamp",
+                              }),
+                            },
+                          ],
+                        },
+                      ]}
+                    />
+                  );
+                })()}
+              </View>
 
-</View>
+              <View style={{ height: 1, backgroundColor: "#333" }} />
+            </View>
 
-<View style={{ height: 1, backgroundColor: "#333" }} />
-</View>
-          
-   <AnimatedFlatList
-  ref={profileTabsFlatListRef}
-  data={profileTabsData}
-  horizontal
-  pagingEnabled
-  showsHorizontalScrollIndicator={false}
-  scrollEventThrottle={16}
-  onScroll={Animated.event(
-    [{ nativeEvent: { contentOffset: { x: profileScrollX } } }],
-    { useNativeDriver: true }
-  )}
-  onMomentumScrollEnd={(e) => {
-    const index = Math.round(e.nativeEvent.contentOffset.x / width);
-    setProfileTabIndex(index);
-  }}
-  getItemLayout={(data, index) => ({
-    length: width,
-    offset: width * index,
-    index,
-  })}
-  keyExtractor={(item, index) => item.key || `ptab-${index}`}
-  renderItem={({ item, index }) => (
-                <View key={item.key || `ptab-${index}`} style={{ width: width, backgroundColor: "#000", minHeight: 500 }}>
+            <View
+              ref={setProfilePagerNode}
+              style={{
+                width,
+                overflow: 'hidden',
+                backgroundColor: '#000',
+                ...(Platform.OS === 'web' ? ({ touchAction: 'pan-y' } as any) : {}),
+              }}
+              {...(Platform.OS === 'web' ? {} : profilePagerPanResponder.panHandlers)}
+              // @ts-ignore web horizontal trackpad swipe support
+              onWheel={Platform.OS === 'web' ? (e: any) => {
+                const dx = Number(e?.nativeEvent?.deltaX ?? e?.deltaX ?? 0);
+                const dy = Number(e?.nativeEvent?.deltaY ?? e?.deltaY ?? 0);
+                if (Math.abs(dx) > 28 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+                  const now = Date.now();
+                  if (now - lastProfileWheelSwipeRef.current > 450) {
+                    lastProfileWheelSwipeRef.current = now;
+                    const nextIdx = dx > 0
+                      ? Math.min(3, profileTabIndexRef.current + 1)
+                      : Math.max(0, profileTabIndexRef.current - 1);
+                    changeProfileTab(nextIdx, true);
+                  }
+                }
+              } : undefined}
+            >
+              <Animated.View
+                style={{
+                  flexDirection: 'row',
+                  width: width * profileTabsData.length,
+                  alignItems: 'flex-start',
+                  transform: [
+                    {
+                      translateX: profileScrollX.interpolate({
+                        inputRange: [0, Math.max(1, width * 3)],
+                        outputRange: [0, -Math.max(1, width * 3)],
+                        extrapolate: 'clamp',
+                      }),
+                    },
+                  ],
+                }}
+              >
+                {profileTabsData.map((item, index) => (
+                  <View key={item.key || `ptab-${index}`} style={{ width: width, backgroundColor: "#000", minHeight: 500 }}>
                   {profileScreenBlank && (
                     <View style={styles.profileTabLoadingOverlay}>
                       {profileContentLoading && <LoadingIndicator />}
@@ -28968,9 +29232,9 @@ setShowCamera(true);
                   )}
                   </View>
                 </View>
-              )}
-              keyExtractor={item => item.key}
-            />
+                ))}
+              </Animated.View>
+            </View>
             </View>
           </ScrollView>
           <BottomNav
@@ -29932,7 +30196,7 @@ const styles = StyleSheet.create({
   socialIconsRow: { flexDirection: 'row', marginTop: 12, justifyContent: 'center', gap: 24, alignItems: 'center' },
   contentTabsBar: { flexDirection: "row", width: "100%", marginTop: 45, backgroundColor: "#101010", zIndex: 10, position: 'relative' },
   contentTabItem: { flex: 1, alignItems: 'center', paddingVertical: 12 },
-  profileTabLine: { height: 2, backgroundColor: 'white', width: 40, position: 'absolute', bottom: 0 },
+  profileTabLine: { height: 2, backgroundColor: 'white', width: 40, position: 'absolute', bottom: 0, left: 0 },
   videoGrid: { flexDirection: "row", flexWrap: "wrap", width: "100%", backgroundColor: "#000", marginTop: 1 },
   videoItem: { width: "33.33%", aspectRatio: 9/16, backgroundColor: "#1A1A1A", borderWidth: 0.5, borderColor: "#000", overflow: 'hidden' },
   videoViews: { position: "absolute", bottom: 6, left: 6, flexDirection: 'row', alignItems: 'center' },
