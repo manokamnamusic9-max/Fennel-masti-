@@ -18,6 +18,7 @@ import {
   StatusBar,
   Linking,
   BackHandler,
+  AppState,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import * as ImagePicker from 'expo-image-picker';
@@ -47,8 +48,10 @@ import {
   getMastiBaseAdsConfig,
   getMastiBaseMonetization,
   getMastiBaseProfile,
+  parseMastiBaseMonetizationFlag,
   parseMastiBaseVerifiedFlag,
   requestMastiBasePayout,
+  resolveOwnMastiBaseProfile,
 } from '../lib/mastiBase';
 import {
   getSupportConversation,
@@ -334,15 +337,19 @@ function MonetizationCriteriaDetails({
   viewfundEnabled,
   viewfundRate,
   currency,
+  monetizationEnabled = true,
+  monetizationStatusMessage = '',
 }: {
   criteria: MonetizationDetail;
   followerCount: number;
   viewfundEnabled: boolean;
   viewfundRate: number | null;
   currency: string;
+  monetizationEnabled?: boolean;
+  monetizationStatusMessage?: string;
 }) {
   const isViewfund = criteria.kind === 'views';
-  const eligible = isViewfund ? viewfundEnabled : followerCount >= criteria.threshold;
+  const eligible = monetizationEnabled && (isViewfund ? viewfundEnabled : followerCount >= criteria.threshold);
   const requiredFollowers = !isViewfund
     ? criteria.threshold.toLocaleString('en-IN')
     : '';
@@ -439,13 +446,16 @@ function MonetizationCriteriaDetails({
           color={eligible ? '#86efac' : '#c4c4c4'}
         />
         <Text style={styles.criteriaInfoText}>
-          {isViewfund
-            ? eligible
-               ? 'English: Reel Play Rewards is active. Earnings are calculated from eligible views on your reels.\nहिंदी: Reel Play Rewards active है। कमाई आपके reels पर मिलने वाले eligible views के आधार पर होगी।'
-               : 'English: Reel Play Rewards is currently inactive and is controlled by Masti Bash. It is invite only; quality content and regular reels may help you receive an invite.\nहिंदी: Reel Play Rewards अभी inactive है और इसे केवल Masti Bash से control किया जाता है।'
-            : eligible
-              ? `${criteria.title} is active because you meet the follower requirement.`
-              : `${criteria.title} will unlock automatically when you reach ${requiredFollowers} followers.`}
+          {!monetizationEnabled
+            ? (monetizationStatusMessage ||
+                'Monetization for this account is currently turned OFF from MastiBase Admin. Earnings and payouts will resume when MastiBase enables it.')
+            : isViewfund
+              ? eligible
+                 ? 'English: Reel Play Rewards is active. Earnings are calculated from eligible views on your reels.\nहिंदी: Reel Play Rewards active है। कमाई आपके reels पर मिलने वाले eligible views के आधार पर होगी।'
+                 : 'English: Reel Play Rewards is currently inactive and is controlled by MastiBase. It is invite only; quality content and regular reels may help you receive an invite.\nहिंदी: Reel Play Rewards अभी inactive है और इसे केवल MastiBase से control किया जाता है।'
+              : eligible
+                ? `${criteria.title} is active because you meet the follower requirement.`
+                : `${criteria.title} will unlock automatically when you reach ${requiredFollowers} followers.`}
         </Text>
       </View>
     </ScrollView>
@@ -766,7 +776,7 @@ function ViewRewardsDetails({
         <View style={[styles.criteriaStatus, enabled ? styles.criteriaStatusActive : styles.criteriaStatusInactive]}>
           {!enabled ? <Ionicons name="lock-closed" size={14} color="#c4c4c4" /> : null}
           <Text style={[styles.criteriaStatusText, enabled && styles.criteriaStatusActiveText]}>
-            {enabled ? 'Active' : 'Inactive'}
+            {enabled ? 'Active' : 'Disabled by MastiBase'}
           </Text>
         </View>
       </View>
@@ -960,12 +970,22 @@ export default function SettingsScreen() {
   const [monetizeModal, setMonetizeModal] = useState(false);
   const [payoutScreen, setPayoutScreen] = useState(false);
   const [monetization, setMonetization] = useState({
+    loaded: false,
+    isEnabled: false,
+    monetizationStatus: 'disabled',
+    statusMessage: '',
+    isAdMobOnly: false,
+    minPayoutAmount: 0,
     available: 0,
     total: 0,
     pending: 0,
     currency: 'INR',
     viewfundEnabled: false,
     viewfundRate: null as number | null,
+    globalMonetizationEnabled: true,
+    virtualGiftingEnabled: true,
+    subscriptionsEnabled: true,
+    badgesEnabled: true,
   });
   const [monetizationLoading, setMonetizationLoading] = useState(false);
   const [monetizationError, setMonetizationError] = useState('');
@@ -1031,6 +1051,55 @@ export default function SettingsScreen() {
     [],
   );
 
+  const getOwnMastiBaseIdentity = () => {
+    const uid = String(appAuth.currentUser?.uid || '').trim();
+    const email = String(appAuth.currentUser?.email || '').trim().toLowerCase();
+    let mastiBaseUserId = '';
+    let storedEmail = '';
+    let storedHandle = '';
+    try {
+      if (uid && typeof localStorage !== 'undefined') {
+        const coreRaw = localStorage.getItem(`@masti_profile_core_${uid}`);
+        if (coreRaw) {
+          const core = JSON.parse(coreRaw);
+          if (core?.mastiBaseUserId) mastiBaseUserId = String(core.mastiBaseUserId).trim();
+          if (core?.email) storedEmail = String(core.email).trim().toLowerCase();
+          if (core?.userId || core?.username) storedHandle = String(core.userId || core.username).trim();
+        }
+        if (!mastiBaseUserId) {
+          const profRaw = localStorage.getItem(`@masti_profile_${uid}`);
+          if (profRaw) {
+            const prof = JSON.parse(profRaw);
+            if (prof?.mastiBaseUserId) mastiBaseUserId = String(prof.mastiBaseUserId).trim();
+            if (!storedEmail && prof?.email) storedEmail = String(prof.email).trim().toLowerCase();
+            if (!storedHandle && (prof?.userId || prof?.username)) {
+              storedHandle = String(prof.userId || prof.username).trim();
+            }
+          }
+        }
+      }
+      if (!mastiBaseUserId && typeof localStorage !== 'undefined') {
+        const curRaw = localStorage.getItem('@masti_current_user');
+        if (curRaw) {
+          const cur = JSON.parse(curRaw);
+          if (!uid || cur?.uid === uid) {
+            if (cur?.mastiBaseUserId) mastiBaseUserId = String(cur.mastiBaseUserId).trim();
+            if (!storedEmail && cur?.email) storedEmail = String(cur.email).trim().toLowerCase();
+          }
+        }
+      }
+    } catch {}
+    const effectiveEmail = email || storedEmail;
+    const candidates = Array.from(
+      new Set(
+        [mastiBaseUserId, effectiveEmail, uid].filter(
+          (v) => Boolean(v) && !String(v).endsWith('@mastiapp.io'),
+        ),
+      ),
+    );
+    return { uid, email: effectiveEmail, mastiBaseUserId, handle: storedHandle, candidates };
+  };
+
   useEffect(() => {
     let disposed = false;
     const loadVerificationStatus = async () => {
@@ -1040,18 +1109,34 @@ export default function SettingsScreen() {
           setVerificationEnabled(adsCfg.isVerificationEnabled !== false);
         }
       } catch {}
-      const email = appAuth.currentUser?.email?.trim().toLowerCase();
-      if (!email) return;
+      const ownId = getOwnMastiBaseIdentity();
+      if (!ownId.uid && !ownId.email && !ownId.mastiBaseUserId) return;
       try {
-        const profile = await getMastiBaseProfile(email);
-        if (!disposed) {
-          setAccountVerified(parseMastiBaseVerifiedFlag(profile?.isVerified));
+        const profile: any = await resolveOwnMastiBaseProfile({
+          mastiBaseUserId: ownId.mastiBaseUserId || undefined,
+          email: ownId.email || undefined,
+          firebaseUid: ownId.uid || undefined,
+          userId: ownId.handle || undefined,
+        });
+        if (!disposed && profile && !profile.lookupFailed) {
+          setAccountVerified(parseMastiBaseVerifiedFlag(profile.isVerified));
         }
       } catch {}
     };
     void loadVerificationStatus();
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void loadVerificationStatus();
+    });
+    const onWindowFocus = () => { void loadVerificationStatus(); };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onWindowFocus);
+    }
     return () => {
       disposed = true;
+      appStateSub.remove();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onWindowFocus);
+      }
     };
   }, [accountModal, videoQualityAccountId]);
 
@@ -1260,21 +1345,26 @@ export default function SettingsScreen() {
   };
 
   const loadMonetization = async (showLoadingState = true) => {
-    const email = appAuth.currentUser?.email?.trim().toLowerCase();
-    if (!email) {
-      setMonetizationError('Please sign in with an email account first.');
+    const ownId = getOwnMastiBaseIdentity();
+    const candidates = ownId.candidates;
+    if (candidates.length === 0) {
+      if (showLoadingState) {
+        setMonetizationError('Please sign in first to view monetization details.');
+      }
       return;
     }
 
-    // Initial open gets a centered loading state. Pull-to-refresh keeps the
-    // existing content visible so the native RefreshControl is the only
-    // spinner shown during the gesture.
-    setMonetizationLoading(showLoadingState);
+    // Initial open gets a centered loading state. Pull-to-refresh or background
+    // refreshes keep the existing content visible without showing a spinner.
+    if (showLoadingState) {
+      setMonetizationLoading(true);
+    }
     setMonetizationError('');
     try {
-      const [response, currentFollowerCount] = await Promise.all([
-        getMastiBaseMonetization(email) as Promise<any>,
-        getFollowerCountForUser(email),
+      const [response, adsCfg, currentFollowerCount] = await Promise.all([
+        getMastiBaseMonetization(candidates) as Promise<any>,
+        getMastiBaseAdsConfig().catch(() => null),
+        getFollowerCountForUser(ownId.email || candidates[0] || ''),
       ]);
       setFollowerCount(currentFollowerCount);
       const data = response?.data ?? response ?? {};
@@ -1337,15 +1427,53 @@ export default function SettingsScreen() {
       if (String(data.payoutMethod ?? savedBankDetails.method ?? '').toLowerCase() === 'bank') {
         setPayoutMethod('bank');
       }
+
+      const parsedUserEnabled =
+        parseMastiBaseMonetizationFlag(response) ??
+        parseMastiBaseMonetizationFlag(data) ??
+        false;
+      const globalMonEnabled = adsCfg?.isMonetizationEnabled !== false;
+      const effectiveEnabled = parsedUserEnabled && globalMonEnabled;
+      const statusLabel = String(
+        response?.monetizationStatus ??
+          data?.monetizationStatus ??
+          data?.appSyncStatus ??
+          (effectiveEnabled ? 'active' : 'disabled'),
+      ).trim();
+      const rawStatusMessage = String(
+        response?.statusMessage ?? data?.statusMessage ?? '',
+      ).trim();
+      const fallbackStatusMessage = !globalMonEnabled
+        ? 'Monetization is currently turned OFF globally by MastiBase Admin.'
+        : effectiveEnabled
+          ? 'Monetization is ACTIVE on Masti Video App. Views earnings and payouts are enabled.'
+          : 'Monetization is DISABLED on Masti Video App by MastiBase Admin. Views will NOT earn revenue and payouts are blocked.';
+
       const rawViewfundRate =
         data.rpm ??
         data.ratePerThousandViews ??
         data.viewfund?.rpm ??
-        data.viewFund?.rpm;
+        data.viewFund?.rpm ??
+        adsCfg?.earningRatePer1000Views;
       const parsedViewfundRate = Number(rawViewfundRate);
+      const minPayout =
+        Number(
+          response?.minPayoutAmount ??
+            data?.minPayoutAmount ??
+            adsCfg?.minWithdrawalAmount ??
+            0,
+        ) || 0;
+
       setMonetization({
+        loaded: true,
+        isEnabled: parsedUserEnabled,
+        monetizationStatus: statusLabel,
+        statusMessage: rawStatusMessage || fallbackStatusMessage,
+        isAdMobOnly: Boolean(response?.isAdMobOnly ?? data?.isAdMobOnly),
+        minPayoutAmount: minPayout,
         available: Number(
-          data.availableBalance ??
+          response?.availableBalance ??
+            data.availableBalance ??
             data.available ??
             data.balance ??
             data.walletBalance ??
@@ -1353,28 +1481,71 @@ export default function SettingsScreen() {
             0,
         ) || 0,
         total: Number(
-          data.totalEarned ??
+          response?.totalEarnings ??
+            data.totalEarned ??
             data.totalEarnings ??
             data.total ??
             data.lifetimeEarnings ??
             0,
         ) || 0,
-        pending: Number(data.pendingBalance ?? data.pending ?? 0) || 0,
-        currency: String(data.currency ?? 'INR'),
-        viewfundEnabled: getViewfundEnabled(data),
+        pending: Number(
+          response?.pendingBalance ??
+            data.pendingBalance ??
+            data.pending ??
+            0,
+        ) || 0,
+        currency: String(response?.currency ?? data.currency ?? 'INR'),
+        viewfundEnabled:
+          effectiveEnabled &&
+          getViewfundEnabled({ ...response, ...data, isEnabled: effectiveEnabled }),
         viewfundRate:
           Number.isFinite(parsedViewfundRate) && parsedViewfundRate >= 0
             ? parsedViewfundRate
             : null,
+        globalMonetizationEnabled: globalMonEnabled,
+        virtualGiftingEnabled: adsCfg?.isVirtualGiftingEnabled !== false,
+        subscriptionsEnabled: adsCfg?.isSubscriptionsEnabled !== false,
+        badgesEnabled: adsCfg?.isBadgesEnabled !== false,
       });
     } catch (error: any) {
-      setMonetizationError(
-        error?.message || 'Could not load monetization details from MastiBase.',
-      );
+      if (showLoadingState) {
+        setMonetizationError(
+          error?.message || 'Could not load monetization details from MastiBase.',
+        );
+      }
     } finally {
-      setMonetizationLoading(false);
+      if (showLoadingState) {
+        setMonetizationLoading(false);
+      }
     }
   };
+
+  useEffect(() => {
+    const ownId = getOwnMastiBaseIdentity();
+    if (ownId.candidates.length === 0) return;
+    void loadMonetization(false);
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void loadMonetization(false);
+    });
+    const onWindowFocus = () => { void loadMonetization(false); };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onWindowFocus);
+    }
+    return () => {
+      appStateSub.remove();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onWindowFocus);
+      }
+    };
+  }, [videoQualityAccountId]);
+
+  useEffect(() => {
+    if (!monetizeModal) return;
+    const timer = setInterval(() => {
+      void loadMonetization(false);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [monetizeModal, videoQualityAccountId]);
 
   const monetizationPTR = usePullToRefresh(async () => {
     await loadMonetization(false);
@@ -1460,14 +1631,51 @@ export default function SettingsScreen() {
   }, [payoutSubmittedAt, payoutProcessAfter]);
 
   const submitPayout = async () => {
-    const email = appAuth.currentUser?.email?.trim().toLowerCase();
+    const ownId = getOwnMastiBaseIdentity();
+    const email = ownId.email || appAuth.currentUser?.email?.trim().toLowerCase();
     const uid = appAuth.currentUser?.uid;
 
     const amount = Number(payoutAmount);
-    if (!email) {
+    if (!email && ownId.candidates.length === 0) {
       Alert.alert('Sign in required', 'Please sign in before requesting a payout.');
       return;
     }
+
+    if (!monetization.isEnabled || !monetization.globalMonetizationEnabled) {
+      Alert.alert(
+        'Monetization Disabled',
+        monetization.statusMessage ||
+          'Monetization is currently turned OFF by MastiBase Admin for your account. Payouts are blocked.',
+      );
+      return;
+    }
+
+    // Live check directly with MastiBase before submitting payout so an Admin
+    // OFF toggle takes effect immediately even before UI polling fires.
+    try {
+      const [liveMon, liveAds] = await Promise.all([
+        getMastiBaseMonetization(ownId.candidates) as Promise<any>,
+        getMastiBaseAdsConfig().catch(() => null),
+      ]);
+      const liveUserOn = parseMastiBaseMonetizationFlag(liveMon) === true;
+      const liveGlobalOn = liveAds?.isMonetizationEnabled !== false;
+      if (!liveUserOn || !liveGlobalOn) {
+        const blockMsg =
+          String(liveMon?.statusMessage || '').trim() ||
+          (!liveGlobalOn
+            ? 'Monetization is currently paused globally by MastiBase Admin.'
+            : 'Monetization is DISABLED on Masti Video App by MastiBase Admin. Payouts are blocked.');
+        setMonetization((prev) => ({
+          ...prev,
+          isEnabled: liveUserOn,
+          globalMonetizationEnabled: liveGlobalOn,
+          viewfundEnabled: false,
+          statusMessage: blockMsg,
+        }));
+        Alert.alert('Monetization Off', blockMsg);
+        return;
+      }
+    } catch {}
 
     // Keep the 72-hour cooldown enforced even if the payout screen is reopened
     // before the async restore effect has finished.
@@ -1504,6 +1712,13 @@ export default function SettingsScreen() {
 
     if (!Number.isFinite(amount) || amount <= 0) {
       Alert.alert('Invalid amount', 'Enter a valid payout amount.');
+      return;
+    }
+    if (monetization.minPayoutAmount > 0 && amount < monetization.minPayoutAmount) {
+      Alert.alert(
+        'Minimum payout not met',
+        `Minimum withdrawal amount set by MastiBase is ${formatMonetizationAmount(monetization.minPayoutAmount, monetization.currency)}.`,
+      );
       return;
     }
     if (amount > monetization.available) {
@@ -1952,9 +2167,14 @@ export default function SettingsScreen() {
     }
   };
 
-  const starsEligible = followerCount >= 500;
-  const subscriptionsEligible = followerCount >= 10000;
-  const badgesEligible = followerCount >= 10000;
+  const userMonetizationActive =
+    monetization.isEnabled && monetization.globalMonetizationEnabled;
+  const starsEligible =
+    userMonetizationActive && monetization.virtualGiftingEnabled && followerCount >= 500;
+  const subscriptionsEligible =
+    userMonetizationActive && monetization.subscriptionsEnabled && followerCount >= 10000;
+  const badgesEligible =
+    userMonetizationActive && monetization.badgesEnabled && followerCount >= 10000;
 
   const settingsItems = [
     {
@@ -2014,7 +2234,12 @@ export default function SettingsScreen() {
       icon: 'cash' as const,
       iconBg: '#059669',
       label: 'Monetize',
-      subtitle: 'View earnings and request UPI or bank payouts',
+      subtitle: 'Controlled by MastiBase · View earnings & payouts',
+      rightText: monetization.loaded
+        ? userMonetizationActive
+          ? 'Active'
+          : 'Off'
+        : undefined,
       onPress: () => {
         setMonetizeModal(true);
         loadMonetization();
@@ -2473,6 +2698,38 @@ export default function SettingsScreen() {
               </>
             ) : (
               <>
+                <View
+                  style={[
+                    styles.monetizeControlBanner,
+                    userMonetizationActive
+                      ? styles.monetizeControlBannerActive
+                      : styles.monetizeControlBannerDisabled,
+                  ]}
+                >
+                  <View style={styles.monetizeControlHeader}>
+                    <Ionicons
+                      name={userMonetizationActive ? 'checkmark-circle' : 'lock-closed'}
+                      size={18}
+                      color={userMonetizationActive ? '#43f27b' : '#f87171'}
+                    />
+                    <Text
+                      style={[
+                        styles.monetizeControlTitle,
+                        { color: userMonetizationActive ? '#43f27b' : '#f87171' },
+                      ]}
+                    >
+                      {userMonetizationActive ? 'Monetization ON' : 'Monetization OFF'}
+                    </Text>
+                    <Text style={styles.monetizeControlSource}>MastiBase Control</Text>
+                  </View>
+                  <Text style={styles.monetizeControlMessage}>
+                    {monetization.statusMessage ||
+                      (userMonetizationActive
+                        ? 'Your account monetization is active on MastiBase.'
+                        : 'Monetization is currently turned OFF for this account from MastiBase Admin.')}
+                  </Text>
+                </View>
+
                 <Text style={styles.monetizationSectionTitle}>Earnings</Text>
 
                 <View style={styles.earningsSummaryBlock}>
@@ -2480,14 +2737,28 @@ export default function SettingsScreen() {
                   <Text style={styles.earningsSummaryAmount}>
                     {formatMonetizationAmount(monetization.available, monetization.currency)}
                   </Text>
-                  <Text style={styles.nextPayoutText}>Next payout • --</Text>
+                  <Text style={styles.nextPayoutText}>
+                    {monetization.pending > 0
+                      ? `Pending payout • ${formatMonetizationAmount(monetization.pending, monetization.currency)}`
+                      : 'Next payout • --'}
+                  </Text>
                 </View>
 
                 <View style={styles.monetizationDivider} />
 
                 <TouchableOpacity
                   style={styles.earningsSummaryRow}
-                  onPress={() => setPayoutScreen(true)}
+                  onPress={() => {
+                    if (!userMonetizationActive) {
+                      Alert.alert(
+                        'Monetization Off',
+                        monetization.statusMessage ||
+                          'MastiBase Admin has turned OFF monetization for your account. Payouts are currently blocked.',
+                      );
+                      return;
+                    }
+                    setPayoutScreen(true);
+                  }}
                   activeOpacity={0.7}
                 >
                   <View style={styles.earningsSummaryRowLeft}>
@@ -2495,16 +2766,20 @@ export default function SettingsScreen() {
                     <Text
                       style={[
                         styles.earningsSummaryStatus,
-                        monetization.viewfundEnabled && styles.earningsSummaryStatusActive,
+                        userMonetizationActive && styles.earningsSummaryStatusActive,
+                        !userMonetizationActive && { color: '#f87171' },
                       ]}
                     >
-                      {monetization.viewfundEnabled ? 'Active' : 'Inactive'}
+                      {userMonetizationActive ? 'Active' : 'Off (Disabled by MastiBase)'}
                     </Text>
                   </View>
                   <View style={styles.earningsSummaryRowRight}>
                     <Text style={styles.earningsSummaryRowAmount}>
                       {formatMonetizationAmount(monetization.available, monetization.currency)}
                     </Text>
+                    {!userMonetizationActive ? (
+                      <Ionicons name="lock-closed" size={17} color="#f87171" />
+                    ) : null}
                     <Ionicons name="chevron-forward" size={20} color="#ffffff" />
                   </View>
                 </TouchableOpacity>
@@ -2645,6 +2920,8 @@ export default function SettingsScreen() {
               viewfundEnabled={monetization.viewfundEnabled}
               viewfundRate={monetization.viewfundRate}
               currency={monetization.currency}
+              monetizationEnabled={userMonetizationActive}
+              monetizationStatusMessage={monetization.statusMessage}
             />
           ) : null}
         </View>
@@ -4016,6 +4293,45 @@ const styles = StyleSheet.create({
     lineHeight: 21,
     textAlign: 'center',
     marginTop: 8,
+  },
+  monetizeControlBanner: {
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginTop: 10,
+    marginBottom: 8,
+  },
+  monetizeControlBannerActive: {
+    backgroundColor: 'rgba(67, 242, 123, 0.08)',
+    borderColor: 'rgba(67, 242, 123, 0.35)',
+  },
+  monetizeControlBannerDisabled: {
+    backgroundColor: 'rgba(248, 113, 113, 0.09)',
+    borderColor: 'rgba(248, 113, 113, 0.38)',
+  },
+  monetizeControlHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 4,
+  },
+  monetizeControlTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    flex: 1,
+  },
+  monetizeControlSource: {
+    color: '#9ca3af',
+    fontSize: 11,
+    fontWeight: '600',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  monetizeControlMessage: {
+    color: '#d4d4d8',
+    fontSize: 13,
+    lineHeight: 19,
   },
   monetizationSectionTitle: {
     color: '#ffffff',

@@ -32,6 +32,7 @@ TouchableOpacity,
   ToastAndroid,
   PermissionsAndroid,
   Pressable,
+  AppState,
 } from 'react-native';
 import { LocalizedText as Text, LocalizedTextInput as TextInput } from '../lib/i18n';
 
@@ -87,6 +88,7 @@ import {
   getMastiBaseProfile,
   getCachedMastiBaseAliases,
   lookupMastiBaseUser,
+  resolveOwnMastiBaseProfile,
   searchMastiBase,
   syncMastiBaseUser,
   parseMastiBaseVerifiedFlag,
@@ -111,6 +113,7 @@ import {
   hydrateFollowsIntoLocalStore,
   migrateFollowOwnerIdentity,
   migrateLocalFollowsToServer,
+  reconcileServerFollowsInLocalStore,
   sanitizeLocalFollowsCollection,
   syncServerFollow,
 } from '../lib/followApi';
@@ -961,31 +964,64 @@ const dedupeFollowDocs = (
   role: 'follower' | 'followee',
   ownerIdentities?: Set<string>,
 ) => {
-  const byIdentity = new Map<string, { id?: string; data: any }>();
+  const byGroupKey = new Map<string, { id?: string; data: any; score: number }>();
+  const aliasToGroupKey = new Map<string, string>();
   const duplicateDocIds: string[] = [];
+
+  const isGenericFollowDisplay = (v: any, handle?: any) => {
+    const s = String(v ?? '').trim();
+    if (!s) return true;
+    const norm = normalizedIdentity(s);
+    if (
+      !norm ||
+      norm === 'masti creator' ||
+      norm === 'masti user' ||
+      norm === 'new user' ||
+      norm === 'newuser' ||
+      norm === 'creator' ||
+      norm === 'user' ||
+      norm === 'guest' ||
+      norm === 'someone' ||
+      norm === 'unknown' ||
+      norm === 'anonymous' ||
+      norm === 'usr_anonymous'
+    ) {
+      return true;
+    }
+    const h = normalizedIdentity(handle);
+    return Boolean(h && norm === h);
+  };
 
   docs.forEach((docSnap: any) => {
     const docId = typeof docSnap?.id === 'string' ? docSnap.id : undefined;
     const data = typeof docSnap?.data === 'function' ? docSnap.data() : docSnap;
     if (!data || typeof data !== 'object') return;
 
-    const followerKeys = [
-      data.followerUserId,
-      data.followerId,
-      data.followerEmail,
-      data.followerUid,
-      ...(Array.isArray(data.followerAliases) ? data.followerAliases : []),
-    ]
-      .map(normalizedIdentity)
-      .filter(Boolean);
-    const followeeKeys = [
-      data.followeeId,
-      data.followeeBackendId,
-      data.followeeEmail,
-      ...(Array.isArray(data.followeeAliases) ? data.followeeAliases : []),
-    ]
-      .map(normalizedIdentity)
-      .filter(Boolean);
+    const followerKeys = Array.from(
+      new Set(
+        [
+          data.followerUserId,
+          data.followerId,
+          data.followerEmail,
+          data.followerUid,
+          ...(Array.isArray(data.followerAliases) ? data.followerAliases : []),
+        ]
+          .map(normalizedIdentity)
+          .filter(Boolean),
+      ),
+    );
+    const followeeKeys = Array.from(
+      new Set(
+        [
+          data.followeeId,
+          data.followeeBackendId,
+          data.followeeEmail,
+          ...(Array.isArray(data.followeeAliases) ? data.followeeAliases : []),
+        ]
+          .map(normalizedIdentity)
+          .filter(Boolean),
+      ),
+    );
 
     const isSelfFollow =
       followerKeys.some((fk) => followeeKeys.includes(fk)) ||
@@ -1000,38 +1036,65 @@ const dedupeFollowDocs = (
       return;
     }
 
-    const key = role === 'follower' ? followerKeys[0] : followeeKeys[0];
-    if (!key) return;
-    if (ownerIdentities && ownerIdentities.has(key)) {
+    const roleKeys = role === 'follower' ? followerKeys : followeeKeys;
+    if (roleKeys.length === 0) return;
+    if (ownerIdentities && roleKeys.some((k) => ownerIdentities.has(k))) {
       if (docId) duplicateDocIds.push(docId);
       return;
     }
 
-    const existing = byIdentity.get(key);
+    const existingGroupKey = roleKeys.map((k) => aliasToGroupKey.get(k)).find(Boolean);
+    const groupKey = existingGroupKey || roleKeys[0];
+    roleKeys.forEach((k) => aliasToGroupKey.set(k, groupKey));
+
+    const score =
+      (docId && docId.includes('__') ? 4 : 0) +
+      (role === 'follower'
+        ? (data?.followerPic ? 3 : 0) + (!isGenericFollowDisplay(data?.followerName, data?.followerId) ? 2 : 0)
+        : (data?.followeePic ? 3 : 0) + (!isGenericFollowDisplay(data?.followeeName, data?.followeeId) ? 2 : 0));
+
+    const existing = byGroupKey.get(groupKey);
     if (!existing) {
-      byIdentity.set(key, { id: docId, data });
+      byGroupKey.set(groupKey, { id: docId, data, score });
       return;
     }
 
-    const existingScore =
-      (existing.id && existing.id.includes('__') ? 4 : 0) +
-      (existing.data?.followerPic ? 2 : 0) +
-      (existing.data?.followeeName ? 1 : 0);
-    const nextScore =
-      (docId && docId.includes('__') ? 4 : 0) +
-      (data?.followerPic ? 2 : 0) +
-      (data?.followeeName ? 1 : 0);
+    const winner = score > existing.score ? data : existing.data;
+    const loser = score > existing.score ? existing.data : data;
+    const mergedData = {
+      ...loser,
+      ...winner,
+      followerPic: winner?.followerPic || loser?.followerPic || '',
+      followeePic: winner?.followeePic || loser?.followeePic || '',
+      followerName: !isGenericFollowDisplay(winner?.followerName, winner?.followerId)
+        ? winner.followerName
+        : (!isGenericFollowDisplay(loser?.followerName, loser?.followerId) ? loser.followerName : (winner?.followerName || loser?.followerName)),
+      followeeName: !isGenericFollowDisplay(winner?.followeeName, winner?.followeeId)
+        ? winner.followeeName
+        : (!isGenericFollowDisplay(loser?.followeeName, loser?.followeeId) ? loser.followeeName : (winner?.followeeName || loser?.followeeName)),
+      followerEmail: winner?.followerEmail || loser?.followerEmail,
+      followerUid: winner?.followerUid || loser?.followerUid,
+      followeeEmail: winner?.followeeEmail || loser?.followeeEmail,
+      followeeBackendId: winner?.followeeBackendId || loser?.followeeBackendId,
+      followerVerified: winner?.followerVerified ?? loser?.followerVerified,
+      followeeVerified: winner?.followeeVerified ?? loser?.followeeVerified,
+      followerAliases: Array.from(new Set([...(loser?.followerAliases || []), ...(winner?.followerAliases || [])])),
+      followeeAliases: Array.from(new Set([...(loser?.followeeAliases || []), ...(winner?.followeeAliases || [])])),
+    };
 
-    if (nextScore > existingScore) {
-      if (existing.id) duplicateDocIds.push(existing.id);
-      byIdentity.set(key, { id: docId, data });
-    } else if (docId && docId !== existing.id) {
-      duplicateDocIds.push(docId);
+    if (score > existing.score) {
+      if (existing.id && existing.id !== docId) duplicateDocIds.push(existing.id);
+      byGroupKey.set(groupKey, { id: docId, data: mergedData, score });
+    } else {
+      byGroupKey.set(groupKey, { id: existing.id, data: mergedData, score: existing.score });
+      if (docId && docId !== existing.id) {
+        duplicateDocIds.push(docId);
+      }
     }
   });
 
   return {
-    records: Array.from(byIdentity.values()).map((entry) => entry.data),
+    records: Array.from(byGroupKey.values()).map((entry) => entry.data),
     duplicateDocIds: Array.from(new Set(duplicateDocIds)),
   };
 };
@@ -2829,6 +2892,7 @@ export default function App() {
     }
   }, []);
   const [isVerified, setIsVerified] = useState(false);
+  const ownVerificationFetchedRef = useRef(false);
   const [hydratedVerifiedMap, setHydratedVerifiedMap] = useState<Record<string, boolean>>({});
   const pendingVerificationLookupsRef = useRef<Set<string>>(new Set());
   const [showChatMenu, setShowChatMenu] = useState(false);
@@ -2979,8 +3043,13 @@ export default function App() {
     }
     try {
       const blocked = await getDoc(doc(db, 'userBlocks', blockDocId(me, peer)));
-      setIsProfileBlocked(blocked.exists());
-      setBlockedProfileIds((previous) => ({ ...previous, [peer]: blocked.exists() }));
+      const nextBlocked = blocked.exists();
+      setIsProfileBlocked(nextBlocked);
+      setBlockedProfileIds((previous) =>
+        Boolean(previous[peer]) === nextBlocked
+          ? previous
+          : { ...previous, [peer]: nextBlocked },
+      );
     } catch (_) {
       setIsProfileBlocked(false);
     }
@@ -3162,8 +3231,16 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const [previousHandles, setPreviousHandles] = useState<string[]>([]);
   const knownHandlesRef = useRef<string[]>([]);
   const editProfileOriginalUserIdRef = useRef<string>('');
-  // Real followers list — local store se live aata hai
+  // Real followers & following records — local store + server sync se live aate hain
   const [followersList, setFollowersList] = useState<any[]>([]);
+  const [ownFollowingRecords, setOwnFollowingRecords] = useState<any[]>([]);
+  const [hydratedFollowModalUsers, setHydratedFollowModalUsers] = useState<Record<string, any>>({});
+  const authoritativeServerFollowingKeysRef = useRef<Set<string> | null>(null);
+  const refreshOwnFollowsRef = useRef<() => Promise<void>>(async () => {});
+  const refreshSelectedPublicProfileRef = useRef<() => Promise<void>>(async () => {});
+  const refreshSelectedProfileFollowsRef = useRef<() => Promise<void>>(async () => {});
+  const runSearchRef = useRef<() => Promise<void>>(async () => {});
+  const searchQueryRef = useRef('');
   const liveOwnFollowCountsRef = useRef({ followers: 0, following: 0 });
   const [activeTab, setActiveTab] = useState(false);
   // When a profile-grid video is opened, keep the player scoped to that
@@ -3382,20 +3459,55 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     AsyncStorage.setItem(`@masti_video_save_counts_${uid}`, JSON.stringify(saveCounts)).catch(() => {});
   }, [saveCounts]);
 
+  const viewCountsRef = useRef<Record<string, number>>(viewCounts);
+  viewCountsRef.current = viewCounts;
+
   useEffect(() => {
     const unsubscribe = onSnapshot(
       collection(db, 'videoInteractions'),
       (snapshot) => {
+        const commentUpdates: Record<string, any[]> = {};
+        const viewUpdates: Record<string, number> = {};
+        let hasCommentUpdates = false;
+        let hasViewUpdates = false;
         snapshot.docs.forEach((interactionSnapshot) => {
           const data = interactionSnapshot.data() as any;
           const videoId = data.videoId || interactionSnapshot.id.replace(/^video_/, '');
           if (Array.isArray(data.comments)) {
-            setVideoComments(prev => ({ ...prev, [videoId]: data.comments }));
+            commentUpdates[videoId] = data.comments;
+            hasCommentUpdates = true;
           }
           if (typeof data.viewCount === 'number') {
-            setViewCounts(prev => ({ ...prev, [videoId]: data.viewCount }));
+            viewUpdates[videoId] = data.viewCount;
+            hasViewUpdates = true;
           }
         });
+        if (hasCommentUpdates) {
+          setVideoComments(prev => {
+            let changed = false;
+            for (const key of Object.keys(commentUpdates)) {
+              const prevArr = prev[key];
+              const nextArr = commentUpdates[key];
+              if (!prevArr || prevArr.length !== nextArr.length) {
+                changed = true;
+                break;
+              }
+            }
+            return changed ? { ...prev, ...commentUpdates } : prev;
+          });
+        }
+        if (hasViewUpdates) {
+          setViewCounts(prev => {
+            let changed = false;
+            for (const key of Object.keys(viewUpdates)) {
+              if (prev[key] !== viewUpdates[key]) {
+                changed = true;
+                break;
+              }
+            }
+            return changed ? { ...prev, ...viewUpdates } : prev;
+          });
+        }
       },
       (error) => console.warn('[Interactions] Live sync unavailable:', error),
     );
@@ -3586,6 +3698,20 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     status: 'pending';
   } | null>(null);
   const [selectedUser, setSelectedUser] = useState(null);
+  const selectedUserRef = useRef<any>(null);
+  selectedUserRef.current = selectedUser;
+  const selectedUserIdentityKey = selectedUser
+    ? String(
+        selectedUser.backendUserId ??
+          selectedUser.mastiBaseUserId ??
+          selectedUser.accountId ??
+          selectedUser.email ??
+          selectedUser.userId ??
+          selectedUser.user ??
+          selectedUser.uid ??
+          '',
+      ).trim()
+    : '';
 
   useEffect(() => {
     let active = true;
@@ -3598,13 +3724,13 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   }, []);
 
   useEffect(() => {
-    if (!isProfile || !selectedUser) {
+    if (!isProfile || !selectedUserRef.current) {
       setShowProfileOptionsMenu(false);
       setIsProfileBlocked(false);
       return;
     }
-    void refreshProfileBlockStatus(selectedUser);
-  }, [isProfile, refreshProfileBlockStatus, selectedUser]);
+    void refreshProfileBlockStatus(selectedUserRef.current);
+  }, [isProfile, refreshProfileBlockStatus, selectedUserIdentityKey]);
   const [name, setName] = useState("New User");
   const [bio, setBio] = useState("");
   const [youtube, setYoutube] = useState("");
@@ -3770,104 +3896,202 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   );
 
   // MastiBase owns per-user verification. Refresh the signed-in creator's
-  // status while Home is focused so admin changes appear without a relogin.
+  // status across app focus, foreground resume, and own-profile opens so admin
+  // blue-tick changes appear on the user's own phone without needing relogin.
+  const refreshOwnMastiBaseStatus = useCallback(async () => {
+    const accountId = appAuth.currentUser?.uid || '';
+    const authEmail = appAuth.currentUser?.email?.trim().toLowerCase() || '';
+    let cachedCore: Record<string, any> = {};
+    if (accountId) {
+      try {
+        cachedCore = await readProfileCoreRecord(accountId);
+      } catch {}
+    }
+    const effectiveEmail =
+      authEmail || String(cachedCore?.email ?? '').trim().toLowerCase();
+    const effectiveBackendUserId = String(
+      mastiBaseUserId || cachedCore?.mastiBaseUserId || '',
+    ).trim();
+    const effectiveHandle = String(
+      userId || cachedCore?.userId || cachedCore?.username || '',
+    ).trim();
+
+    if (!accountId && !effectiveEmail && !effectiveBackendUserId) return;
+
+    try {
+      const profile: any = await resolveOwnMastiBaseProfile({
+        mastiBaseUserId: effectiveBackendUserId || undefined,
+        email: effectiveEmail || undefined,
+        firebaseUid: accountId || undefined,
+        userId: effectiveHandle || undefined,
+      });
+      if (!profile || profile.lookupFailed) return;
+      if (accountId && appAuth.currentUser?.uid && appAuth.currentUser.uid !== accountId) {
+        return;
+      }
+
+      const verified = parseMastiBaseVerifiedFlag(profile.isVerified);
+      ownVerificationFetchedRef.current = true;
+      setIsVerified(verified);
+
+      const resolvedMastiId = String(
+        profile.mastiBaseUserId || profile.id || effectiveBackendUserId || '',
+      ).trim();
+      if (resolvedMastiId && resolvedMastiId !== mastiBaseUserId) {
+        setMastiBaseUserId(resolvedMastiId);
+      }
+
+      if (accountId) {
+        void saveProfileCoreRecord(accountId, {
+          isVerified: verified,
+          ...(resolvedMastiId ? { mastiBaseUserId: resolvedMastiId } : {}),
+        }).catch(() => {});
+      }
+
+      const ownVerifiedKeys = Array.from(
+        new Set(
+          [
+            accountId,
+            effectiveEmail,
+            effectiveBackendUserId,
+            resolvedMastiId,
+            userId,
+            profile.username,
+            profile.userId,
+            profile.mastiBaseUserId,
+            profile.id,
+            profile.email,
+          ]
+            .map(normalizedIdentity)
+            .filter(Boolean),
+        ),
+      );
+      if (ownVerifiedKeys.length > 0) {
+        setHydratedVerifiedMap((previous) => {
+          const next = { ...previous };
+          let changed = false;
+          ownVerifiedKeys.forEach((key) => {
+            if (next[key] !== verified) {
+              next[key] = verified;
+              changed = true;
+            }
+          });
+          return changed ? next : previous;
+        });
+      }
+
+      const followersCount = mastiBaseCount(profile.followersCount);
+      const followingCount = mastiBaseCount(profile.followingCount);
+      if (
+        followersCount !== undefined &&
+        followersCount > 0 &&
+        followersCount !== 1420 &&
+        followersCount !== 1421 &&
+        liveOwnFollowCountsRef.current.followers === 0
+      ) {
+        setOwnFollowers(followersCount);
+      }
+      if (
+        followingCount !== undefined &&
+        followingCount > 0 &&
+        followingCount !== 156 &&
+        liveOwnFollowCountsRef.current.following === 0
+      ) {
+        setOwnFollowingCount(followingCount);
+      }
+
+      const normalizedResolvedBackendId = resolvedMastiId.toLowerCase();
+      setVideos((previous) => {
+        let anyChanged = false;
+        const next = previous.map((video) => {
+          const videoBackendUserId = String(video.backendUserId ?? '')
+            .trim()
+            .toLowerCase();
+          const belongsToAccount =
+            (accountId && video.accountId === accountId) ||
+            (effectiveEmail &&
+              (String(video.accountId ?? '').trim().toLowerCase() === effectiveEmail ||
+                String(video.email ?? '').trim().toLowerCase() === effectiveEmail)) ||
+            (!!normalizedResolvedBackendId &&
+              videoBackendUserId === normalizedResolvedBackendId);
+          if (belongsToAccount && video.isVerified !== verified) {
+            anyChanged = true;
+            return { ...video, isVerified: verified };
+          }
+          return video;
+        });
+        return anyChanged ? next : previous;
+      });
+    } catch (error) {
+      console.warn('[Profile] MastiBase verification refresh failed:', error);
+    }
+  }, [mastiBaseUserId, userId]);
+
   useFocusEffect(
     useCallback(() => {
       const accountId = appAuth.currentUser?.uid;
       const email = appAuth.currentUser?.email?.trim().toLowerCase();
-      const backendUserId = String(mastiBaseUserId ?? '').trim().toLowerCase();
-      if (!accountId || !email) return undefined;
+      if (!accountId && !email && !mastiBaseUserId) return undefined;
 
-      let cancelled = false;
-      const refreshVerificationStatus = async () => {
-        try {
-          const profile = await getMastiBaseProfile(email);
-          if (cancelled || appAuth.currentUser?.uid !== accountId) return;
-
-          const verified = parseMastiBaseVerifiedFlag(profile.isVerified);
-          setIsVerified(verified);
-          const ownVerifiedKeys = Array.from(
-            new Set(
-              [
-                accountId,
-                email,
-                backendUserId,
-                userId,
-                profile.username,
-                profile.userId,
-                profile.mastiBaseUserId,
-              ]
-                .map(normalizedIdentity)
-                .filter(Boolean),
-            ),
-          );
-          if (ownVerifiedKeys.length > 0) {
-            setHydratedVerifiedMap((previous) => {
-              const next = { ...previous };
-              let changed = false;
-              ownVerifiedKeys.forEach((key) => {
-                if (next[key] !== verified) {
-                  next[key] = verified;
-                  changed = true;
-                }
-              });
-              return changed ? next : previous;
-            });
-          }
-          const followersCount = mastiBaseCount(profile.followersCount);
-          const followingCount = mastiBaseCount(profile.followingCount);
-          if (
-            followersCount !== undefined &&
-            followersCount > 0 &&
-            followersCount !== 1420 &&
-            followersCount !== 1421 &&
-            liveOwnFollowCountsRef.current.followers === 0
-          ) {
-            setOwnFollowers(followersCount);
-          }
-          if (
-            followingCount !== undefined &&
-            followingCount > 0 &&
-            followingCount !== 156 &&
-            liveOwnFollowCountsRef.current.following === 0
-          ) {
-            setOwnFollowingCount(followingCount);
-          }
-          setVideos((previous) =>
-            previous.map((video) => {
-              const videoBackendUserId = String(video.backendUserId ?? '')
-                .trim()
-                .toLowerCase();
-              const belongsToAccount =
-                video.accountId === accountId ||
-                String(video.accountId ?? '').trim().toLowerCase() === email ||
-                String(video.email ?? '').trim().toLowerCase() === email ||
-                (!!backendUserId && videoBackendUserId === backendUserId);
-              return belongsToAccount ? { ...video, isVerified: verified } : video;
-            }),
-          );
-        } catch (error) {
-          if (!cancelled) {
-            console.warn('[Profile] MastiBase verification refresh failed:', error);
-          }
-        }
-      };
-
-      void refreshVerificationStatus();
+      void refreshOwnMastiBaseStatus();
+      void refreshOwnFollowsRef.current();
       const refreshTimer = setInterval(() => {
-        void refreshVerificationStatus();
-      }, 30000);
+        void refreshOwnMastiBaseStatus();
+        void refreshOwnFollowsRef.current();
+      }, 15000);
 
       return () => {
-        cancelled = true;
         clearInterval(refreshTimer);
       };
     }, [
       appAuth.currentUser?.email,
       appAuth.currentUser?.uid,
       mastiBaseUserId,
+      refreshOwnMastiBaseStatus,
     ]),
   );
+
+  const hasSelectedUser = Boolean(selectedUser);
+  useEffect(() => {
+    if (!isProfile || hasSelectedUser) return;
+    void refreshOwnMastiBaseStatus();
+    void refreshOwnFollowsRef.current();
+  }, [isProfile, hasSelectedUser, refreshOwnMastiBaseStatus]);
+
+  useEffect(() => {
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void refreshOwnMastiBaseStatus();
+        void refreshOwnFollowsRef.current();
+      }
+    });
+    if (typeof window !== 'undefined') {
+      const handleWindowFocus = () => {
+        void refreshOwnMastiBaseStatus();
+        void refreshOwnFollowsRef.current();
+      };
+      const handleVisibility = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+          void refreshOwnMastiBaseStatus();
+          void refreshOwnFollowsRef.current();
+        }
+      };
+      window.addEventListener('focus', handleWindowFocus);
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibility);
+      }
+      return () => {
+        appStateSub.remove();
+        window.removeEventListener('focus', handleWindowFocus);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', handleVisibility);
+        }
+      };
+    }
+    return () => {
+      appStateSub.remove();
+    };
+  }, [refreshOwnMastiBaseStatus]);
 
   // ─── Backend persistence (MastiBase direct feed) ─────────────────────────
   // The feed client connects directly to the configured MastiBase URL.
@@ -3939,18 +4163,22 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     authUid: currentAuthUid,
     email: appAuth.currentUser?.email,
   });
-  const currentChatOwnerIds = Array.from(new Set(
-    [
-      currentMessagingId,
-      mastiBaseUserId,
-      appAuth.currentUser?.email?.trim().toLowerCase(),
-      currentAuthUid,
-      !isPlaceholderProfileHandle(userId) ? String(userId ?? '').trim().replace(/^@+/, '') : '',
-      !isPlaceholderProfileHandle(userId) ? userId : '',
-    ]
-      .map(value => String(value ?? '').trim())
-      .filter(v => Boolean(v) && !PLACEHOLDER_MSG_HANDLES.has(normalizedIdentity(v))),
-  ));
+  const currentChatOwnerIdsKey = [
+    currentMessagingId,
+    mastiBaseUserId,
+    appAuth.currentUser?.email?.trim().toLowerCase(),
+    currentAuthUid,
+    !isPlaceholderProfileHandle(userId) ? String(userId ?? '').trim().replace(/^@+/, '') : '',
+    !isPlaceholderProfileHandle(userId) ? userId : '',
+  ]
+    .map(value => String(value ?? '').trim())
+    .filter(v => Boolean(v) && !PLACEHOLDER_MSG_HANDLES.has(normalizedIdentity(v)))
+    .join('\u001f');
+
+  const currentChatOwnerIds = useMemo(
+    () => Array.from(new Set(currentChatOwnerIdsKey ? currentChatOwnerIdsKey.split('\u001f') : [])),
+    [currentChatOwnerIdsKey],
+  );
   const chatPeerMessagingId = messagingIdentity(chatUser);
   const chatPeerAuthId = chatIdentity(chatUser) || chatPeerMessagingId;
   const chatPeerAliases = Array.from(
@@ -4845,7 +5073,22 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         .filter(Boolean);
 
       if (ownKeys.length > 0 && entityKeys.some((k) => ownKeys.includes(k))) {
-        return isVerified === true;
+        if (isVerified === true) return true;
+        if (!ownVerificationFetchedRef.current) {
+          for (const k of entityKeys) {
+            if (k in hydratedVerifiedMap) {
+              return hydratedVerifiedMap[k] === true;
+            }
+          }
+          if (typeof entity === 'object') {
+            const explicitFlag =
+              entity.profile?.isVerified ?? entity.isVerified ?? entity.user?.isVerified;
+            if (explicitFlag !== undefined && explicitFlag !== null) {
+              return parseMastiBaseVerifiedFlag(explicitFlag);
+            }
+          }
+        }
+        return false;
       }
 
       for (const k of entityKeys) {
@@ -5020,10 +5263,12 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       });
       setFollowingUsers((previous) => {
         const prevArray = Array.isArray(previous) ? previous : [];
+        const authKeys = authoritativeServerFollowingKeysRef.current;
         const next = new Map<string, string>();
         prevArray.forEach((handle) => {
           const key = normalizedIdentity(handle);
-          if (key && !selfKeys.has(key) && !explicitUnfollowedKeysRef.current.has(key)) {
+          if (!key || selfKeys.has(key) || explicitUnfollowedKeysRef.current.has(key)) return;
+          if (!authKeys || authKeys.has(key) || remoteFollowingStateRef.current.get(key)?.isFollowing === true) {
             next.set(key, handle);
           }
         });
@@ -5090,6 +5335,30 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         });
         return next;
       });
+      const ownFeedVerifiedMismatch = fetchedVideos.some((video) => {
+        const videoKeys = [
+          video.profile?.mastiBaseUserId,
+          video.profile?.id,
+          video.profile?.firebaseUid,
+          video.profile?.uid,
+          video.profile?.email,
+          video.profile?.username,
+          video.profile?.userId,
+          video.userId,
+          video.username,
+          video.accountId,
+        ]
+          .map(normalizedIdentity)
+          .filter(Boolean);
+        if (!videoKeys.some((k) => selfKeys.has(k))) return false;
+        const feedVerified = parseMastiBaseVerifiedFlag(
+          video.profile?.isVerified ?? video.isVerified,
+        );
+        return feedVerified && !isVerified;
+      });
+      if (ownFeedVerifiedMismatch) {
+        void refreshOwnMastiBaseStatus();
+      }
       return { isError: false };
     } catch (error) {
       feedConnectivityRef.current = 'offline';
@@ -5451,7 +5720,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       ? profileImage
       : persistedProfileImage,
     isVerified: isCurrentAccountVideo
-      ? isVerified
+      ? (isVerified || (!ownVerificationFetchedRef.current && parseMastiBaseVerifiedFlag(v.profile?.isVerified ?? v.isVerified)))
       : parseMastiBaseVerifiedFlag(v.profile?.isVerified ?? v.isVerified),
     isLiked: v.social?.isLiked === true,
     isFollowingCreator: v.social?.isFollowingCreator === true,
@@ -8371,7 +8640,7 @@ useEffect(() => {
   if (!currentItem || currentItem.isSponsoredAd || showCamera || recordedVideoUri || isUploading) return;
   void incrementViewLive(
     currentItem.id,
-    viewCounts[currentItem.id] ??
+    viewCountsRef.current[currentItem.id] ??
       currentItem.views ??
       currentItem.viewCount ??
       0,
@@ -8383,7 +8652,6 @@ useEffect(() => {
   playbackVideos,
   recordedVideoUri,
   showCamera,
-  viewCounts,
 ]);
 
 // ✅ Once a just-uploaded video actually appears in the (recomputed) feed list,
@@ -8890,6 +9158,8 @@ useEffect(() => {
       profilePhotoSyncRetryRef.current = null;
       remoteFollowingStateRef.current.clear();
       explicitUnfollowedKeysRef.current.clear();
+      authoritativeServerFollowingKeysRef.current = null;
+      setOwnFollowingRecords([]);
       // Stop all account-scoped writes while the next account is loading.
       hydratedProfileUidRef.current = null;
       setProfileImageUploadUri(null);
@@ -8938,6 +9208,9 @@ useEffect(() => {
         setRemoteBookmarkVideos([]);
         setFollowingUsers([]);
         setFollowingUserAliases([]);
+        ownVerificationFetchedRef.current = false;
+        setIsVerified(false);
+        setMastiBaseUserId(null);
         setFollowersList([]);
         setOwnFollowers(0);
         setOwnFollowingCount(null);
@@ -9394,7 +9667,12 @@ useEffect(() => {
 
               const [uploaded, remoteProfile] = await Promise.all([
                 uploadPendingDpPromise,
-                getMastiBaseProfile(effectiveSyncEmail).catch(() => null),
+                resolveOwnMastiBaseProfile({
+                  mastiBaseUserId: persistedMastiBaseUserId || undefined,
+                  email: effectiveSyncEmail,
+                  firebaseUid: accountId,
+                  userId: hasRealHandle ? reconcileHandle : undefined,
+                }).catch(() => null),
               ]);
 
               if (
@@ -9421,14 +9699,45 @@ useEffect(() => {
                 }).catch(() => {});
               }
 
-              if (remoteProfile) {
-                if (remoteProfile.mastiBaseUserId) {
-                  setMastiBaseUserId(remoteProfile.mastiBaseUserId);
+              if (remoteProfile && !remoteProfile.lookupFailed) {
+                const resolvedRemoteId = String(
+                  remoteProfile.mastiBaseUserId || remoteProfile.id || '',
+                ).trim();
+                if (resolvedRemoteId) {
+                  setMastiBaseUserId(resolvedRemoteId);
                 }
                 const remoteVerified = parseMastiBaseVerifiedFlag(remoteProfile.isVerified);
-                if (remoteVerified) {
-                  setIsVerified(true);
+                ownVerificationFetchedRef.current = true;
+                setIsVerified(remoteVerified);
+                const bootVerifiedKeys = Array.from(
+                  new Set(
+                    [
+                      accountId,
+                      effectiveSyncEmail,
+                      persistedMastiBaseUserId,
+                      resolvedRemoteId,
+                      reconcileHandle,
+                      remoteProfile.username,
+                      remoteProfile.userId,
+                      remoteProfile.email,
+                    ]
+                      .map(normalizedIdentity)
+                      .filter(Boolean),
+                  ),
+                );
+                if (bootVerifiedKeys.length > 0) {
+                  setHydratedVerifiedMap((previous) => {
+                    const next = { ...previous };
+                    bootVerifiedKeys.forEach((key) => {
+                      next[key] = remoteVerified;
+                    });
+                    return next;
+                  });
                 }
+                void saveProfileCoreRecord(accountId, {
+                  isVerified: remoteVerified,
+                  ...(resolvedRemoteId ? { mastiBaseUserId: resolvedRemoteId } : {}),
+                }).catch(() => {});
                 const remoteAvatar = normalizeMastiAvatarUrl(
                   remoteProfile.avatarUrl || remoteProfile.profileImage || '',
                 );
@@ -9507,6 +9816,14 @@ useEffect(() => {
               ) {
                 setMastiBaseUserId(syncedOnBoot.mastiBaseUserId);
               }
+              if (
+                parseMastiBaseVerifiedFlag(syncedOnBoot?.isVerified) &&
+                appAuth.currentUser?.uid === accountId
+              ) {
+                ownVerificationFetchedRef.current = true;
+                setIsVerified(true);
+                void saveProfileCoreRecord(accountId, { isVerified: true }).catch(() => {});
+              }
               if (remoteDpUrl && appAuth.currentUser?.uid === accountId) {
                 setVideos((previous) => previous.map((video) => (
                   video.accountId === accountId ||
@@ -9555,12 +9872,12 @@ useEffect(() => {
   }, []);
 
   // ── Live follows listeners ──────────────────────────────────────────────
-  // 0) Startup sanitization + durable server follow restore across logout/restart
-  useEffect(() => {
+  // 0) Authoritative server follow sync (usable on boot, profile open, modal open, foreground & PTR)
+  const refreshOwnFollowsFromServer = useCallback(async () => {
     const uid = appAuth.currentUser?.uid;
     const email = appAuth.currentUser?.email?.trim().toLowerCase();
     if (!uid || !userId || isPlaceholderProfileHandle(userId) || editProfile || isSavingProfile) return;
-    let cancelled = false;
+
     const cleanHandle = userId.replace(/^@+/, '').trim();
     const ownerIdentities = Array.from(new Set([
       userId,
@@ -9573,33 +9890,93 @@ useEffect(() => {
       mastiBaseUserId,
     ].filter(Boolean))) as string[];
 
-    const syncFollowsOnLogin = async () => {
+    try {
       const cleanedLocal = await sanitizeLocalFollowsCollection(db, ownerIdentities);
-      if (cancelled) return;
-      if (cleanedLocal.length > 0) {
-        await migrateLocalFollowsToServer(cleanedLocal);
+      const migrationKey = `@masti_follows_migrated_v2_${uid}`;
+      const alreadyMigrated = (() => {
+        try {
+          return localStorage.getItem(migrationKey) === '1';
+        } catch {
+          return false;
+        }
+      })();
+      if (!alreadyMigrated) {
+        if (cleanedLocal.length > 0) {
+          await migrateLocalFollowsToServer(cleanedLocal);
+        }
+        try {
+          localStorage.setItem(migrationKey, '1');
+        } catch {}
       }
+
       const serverData = await fetchServerFollows(ownerIdentities);
-      if (cancelled || !serverData) return;
-      const serverRecords = [...serverData.followers, ...serverData.following].filter((rec: any) => {
+      if (!serverData) return;
+
+      const serverFollowingKeys = new Set<string>();
+      (serverData.following || []).forEach((rec: any) => {
         const tKeys = [
           rec?.followeeId,
           rec?.followeeBackendId,
           rec?.followeeEmail,
           ...(Array.isArray(rec?.followeeAliases) ? rec.followeeAliases : []),
-        ].map(normalizedIdentity).filter(Boolean);
-        return !tKeys.some((k) => explicitUnfollowedKeysRef.current.has(k));
+        ]
+          .map(normalizedIdentity)
+          .filter(Boolean);
+        tKeys.forEach((k) => {
+          if (!explicitUnfollowedKeysRef.current.has(k)) {
+            serverFollowingKeys.add(k);
+          }
+        });
       });
-      if (serverRecords.length > 0) {
-        await hydrateFollowsIntoLocalStore(db, serverRecords, ownerIdentities);
-      }
-    };
+      authoritativeServerFollowingKeysRef.current = serverFollowingKeys;
 
-    void syncFollowsOnLogin();
-    return () => {
-      cancelled = true;
-    };
+      // Remove stale remoteFollowingStateRef entries that were unfollowed on another device
+      Array.from(remoteFollowingStateRef.current.entries()).forEach(([key, val]) => {
+        const handleKey = normalizedIdentity(val?.handle) || key;
+        if (!serverFollowingKeys.has(key) && !serverFollowingKeys.has(handleKey)) {
+          remoteFollowingStateRef.current.delete(key);
+        }
+      });
+
+      await reconcileServerFollowsInLocalStore(
+        db,
+        ownerIdentities,
+        serverData,
+        explicitUnfollowedKeysRef.current,
+      );
+    } catch (err) {
+      console.warn('[Follows] Server follow sync failed:', err);
+    }
   }, [userId, previousHandles, appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId, editProfile, isSavingProfile]);
+
+  refreshOwnFollowsRef.current = refreshOwnFollowsFromServer;
+
+  const previousHandlesKey = previousHandles.join(',');
+  const previousHandlesRef = useRef<string[]>(previousHandles);
+  previousHandlesRef.current = previousHandles;
+
+  const sameStringArray = (a: string[], b: string[]) =>
+    a.length === b.length && a.every((v, i) => v === b[i]);
+
+  const followRecordsSignature = (records: any[]) =>
+    records
+      .map((r: any) =>
+        [
+          r?.id ?? '',
+          r?.followerId ?? '',
+          r?.followerName ?? '',
+          r?.followerPic ?? '',
+          r?.followeeId ?? '',
+          r?.followeeName ?? '',
+          r?.followeePic ?? '',
+          r?.followeeBackendId ?? '',
+        ].join('\u001f'),
+      )
+      .join('\u001e');
+
+  useEffect(() => {
+    void refreshOwnFollowsFromServer();
+  }, [refreshOwnFollowsFromServer]);
 
   // 1) Mujhe koun follow karta hai (ownFollowers count + followersList)
   useEffect(() => {
@@ -9610,7 +9987,7 @@ useEffect(() => {
       userId,
       cleanHandle,
       handleWithAt,
-      ...previousHandles,
+      ...previousHandlesRef.current,
       editProfileOriginalUserIdRef.current,
       appAuth.currentUser?.uid,
       appAuth.currentUser?.email,
@@ -9636,8 +10013,9 @@ useEffect(() => {
       });
       const { records, duplicateDocIds } = dedupeFollowDocs(matchingDocs, 'follower', ownerIdentities);
       liveOwnFollowCountsRef.current.followers = records.length;
-      setOwnFollowers(records.length);
-      setFollowersList(records);
+      setOwnFollowers((prev) => (prev === records.length ? prev : records.length));
+      const nextSig = followRecordsSignature(records);
+      setFollowersList((prev) => (followRecordsSignature(prev) === nextSig ? prev : records));
       if (duplicateDocIds.length > 0) {
         duplicateDocIds.forEach((dupId) => {
           void deleteDoc(doc(db, 'follows', dupId)).catch(() => {});
@@ -9647,9 +10025,9 @@ useEffect(() => {
       console.warn('[Follows] Listener error:', err);
     });
     return () => unsub();
-  }, [userId, previousHandles, appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId, editProfile, isSavingProfile]);
+  }, [userId, previousHandlesKey, appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId, editProfile, isSavingProfile]);
 
-  // 2) Main kisko follow karta hun (followingUsers array)
+  // 2) Main kisko follow karta hun (followingUsers array + rich following records)
   useEffect(() => {
     if (!userId || !appAuth.currentUser?.uid || isPlaceholderProfileHandle(userId) || editProfile || isSavingProfile) return;
     const cleanHandle = userId.replace(/^@+/, '').trim();
@@ -9658,7 +10036,7 @@ useEffect(() => {
       userId,
       cleanHandle,
       handleWithAt,
-      ...previousHandles,
+      ...previousHandlesRef.current,
       editProfileOriginalUserIdRef.current,
       appAuth.currentUser?.uid,
       appAuth.currentUser?.email,
@@ -9684,6 +10062,8 @@ useEffect(() => {
         return fKeys.some((k) => ownerIdentities.has(k));
       });
       const { records, duplicateDocIds } = dedupeFollowDocs(matchingDocs, 'followee', ownerIdentities);
+      const nextSig = followRecordsSignature(records);
+      setOwnFollowingRecords((prev) => (followRecordsSignature(prev) === nextSig ? prev : records));
       const safeAliases = Array.from(new Set(
         records
           .flatMap((d: any) => [
@@ -9716,9 +10096,9 @@ useEffect(() => {
       });
       const nextFollowing = Array.from(merged.values());
       liveOwnFollowCountsRef.current.following = nextFollowing.length;
-      setFollowingUserAliases(safeAliases);
-      setFollowingUsers(nextFollowing);
-      setOwnFollowingCount(nextFollowing.length);
+      setFollowingUserAliases((prev) => (sameStringArray(prev, safeAliases) ? prev : safeAliases));
+      setFollowingUsers((prev) => (sameStringArray(prev, nextFollowing) ? prev : nextFollowing));
+      setOwnFollowingCount((prev) => (prev === nextFollowing.length ? prev : nextFollowing.length));
       if (duplicateDocIds.length > 0) {
         duplicateDocIds.forEach((dupId) => {
           void deleteDoc(doc(db, 'follows', dupId)).catch(() => {});
@@ -9728,7 +10108,7 @@ useEffect(() => {
       console.warn('[Following] Listener error:', err);
     });
     return () => unsub();
-  }, [userId, previousHandles, appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId, editProfile, isSavingProfile]);
+  }, [userId, previousHandlesKey, appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId, editProfile, isSavingProfile]);
 
   const selectedProfileLookupCandidates = selectedUser
     ? Array.from(new Set([
@@ -9752,6 +10132,217 @@ useEffect(() => {
     : [];
   const selectedProfileLookupKey = selectedProfileLookupCandidates.join('\u001f');
 
+  const refreshSelectedPublicProfile = useCallback(async (isCancelled?: () => boolean) => {
+    if (!isProfile || !selectedUser || selectedProfileLookupCandidates.length === 0) return;
+    const targetIdentities = new Set(
+      selectedProfileLookupCandidates.map(normalizedIdentity).filter(Boolean),
+    );
+
+    for (const candidate of selectedProfileLookupCandidates) {
+      let remoteProfile: any;
+      try {
+        remoteProfile = await lookupMastiBaseUser(candidate);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/not configured|HTTP (?:401|403|5\d\d)|failed to fetch|network request failed/i.test(message)) {
+          console.warn('[Profile] Public profile refresh is unavailable:', error);
+          break;
+        }
+        continue;
+      }
+
+      if (!remoteProfile) continue;
+      if (isCancelled?.()) return;
+
+      const remoteSocialLinks = remoteProfile.socialLinks ?? {};
+      const remoteAvatar = normalizeMastiAvatarUrl(
+        remoteProfile.avatarUrl ??
+          remoteProfile.profileImage ??
+          remoteProfile.profilePic ??
+          remoteProfile.profilePicture ??
+          remoteProfile.photoUrl ??
+          remoteProfile.photoURL ??
+          remoteProfile.profile?.avatarUrl ??
+          remoteProfile.profile?.profileImage,
+      );
+      const remoteName = String(
+        remoteProfile.name ?? remoteProfile.displayName ?? '',
+      ).trim();
+      const remoteHandle = String(
+        remoteProfile.username ?? remoteProfile.userName ?? '',
+      ).trim();
+      const nextAvatarCache = remoteAvatar
+        ? await rememberPublicProfileAvatar(remoteAvatar, [
+            ...selectedProfileLookupCandidates,
+            remoteProfile.id,
+            remoteProfile.mastiBaseUserId,
+            remoteProfile.username,
+            remoteProfile.userName,
+            remoteProfile.firebaseUid,
+            remoteProfile.authUid,
+            remoteProfile.uid,
+          ])
+        : null;
+      if (isCancelled?.()) return;
+      if (nextAvatarCache) setPublicProfileAvatarCache(nextAvatarCache);
+
+      const remoteVerified = parseMastiBaseVerifiedFlag(remoteProfile.isVerified);
+      const verifiedKeys = Array.from(
+        new Set([
+          ...Array.from(targetIdentities),
+          ...getVideoOwnerIdentities(remoteProfile),
+        ]),
+      );
+      if (verifiedKeys.length > 0) {
+        setHydratedVerifiedMap((previous) => {
+          const next = { ...previous };
+          let changed = false;
+          verifiedKeys.forEach((key) => {
+            if (next[key] !== remoteVerified) {
+              next[key] = remoteVerified;
+              changed = true;
+            }
+          });
+          return changed ? next : previous;
+        });
+      }
+
+      setSelectedUser((current: any) => {
+        if (!current) return current;
+        const currentIdentities = getVideoOwnerIdentities(current);
+        if (!currentIdentities.some((identity) => targetIdentities.has(identity))) {
+          return current;
+        }
+        const currentProfile = current.profile ?? {};
+
+        const avatar = remoteAvatar || normalizeMastiAvatarUrl(
+          currentProfile.avatarUrl ??
+            currentProfile.profileImage ??
+            current.profileImage ??
+            current.avatarUrl ??
+            current.profilePic,
+        );
+        const socialLinks = {
+          ...(currentProfile.socialLinks ?? {}),
+          ...(current.socialLinks ?? {}),
+          ...remoteSocialLinks,
+        };
+        const bio = String(
+          remoteProfile.bio ?? current.bio ?? currentProfile.bio ?? '',
+        ).trim();
+        const name = remoteName || current.name || currentProfile.name || '';
+
+        const nextUser = remoteHandle || current.user || current.userId || current.username;
+        const nextUserId = remoteHandle || current.userId || current.user || current.username;
+        const nextUsername = remoteHandle || current.username || current.userId || current.user;
+        const nextEmail = remoteProfile.email || current.email || currentProfile.email;
+        const nextBackendUserId =
+          remoteProfile.mastiBaseUserId ||
+          remoteProfile.id ||
+          current.backendUserId ||
+          current.mastiBaseUserId;
+        const nextMastiBaseUserId =
+          remoteProfile.mastiBaseUserId ||
+          remoteProfile.id ||
+          current.mastiBaseUserId ||
+          current.backendUserId;
+        const nextFollowers =
+          remoteProfile.followersCount ??
+          current.followers ??
+          current.followersCount ??
+          currentProfile.followersCount;
+        const nextFollowersCount =
+          remoteProfile.followersCount ??
+          current.followersCount ??
+          currentProfile.followersCount;
+        const nextFollowing =
+          remoteProfile.followingCount ??
+          current.following ??
+          current.followingCount ??
+          currentProfile.followingCount;
+        const nextFollowingCount =
+          remoteProfile.followingCount ??
+          current.followingCount ??
+          currentProfile.followingCount;
+        const nextInstagram =
+          remoteSocialLinks.instagram ||
+          current.instagram ||
+          currentProfile.socialLinks?.instagram ||
+          '';
+        const nextYoutube =
+          remoteSocialLinks.youtube ||
+          current.youtube ||
+          currentProfile.socialLinks?.youtube ||
+          '';
+        const nextFacebook =
+          remoteSocialLinks.facebook ||
+          current.facebook ||
+          currentProfile.socialLinks?.facebook ||
+          '';
+
+        if (
+          current.user === nextUser &&
+          current.userId === nextUserId &&
+          current.username === nextUsername &&
+          current.email === nextEmail &&
+          current.backendUserId === nextBackendUserId &&
+          current.mastiBaseUserId === nextMastiBaseUserId &&
+          current.name === name &&
+          current.bio === bio &&
+          current.profileImage === avatar &&
+          current.avatarUrl === avatar &&
+          current.followers === nextFollowers &&
+          current.followersCount === nextFollowersCount &&
+          current.following === nextFollowing &&
+          current.followingCount === nextFollowingCount &&
+          current.isVerified === remoteVerified &&
+          current.instagram === nextInstagram &&
+          current.youtube === nextYoutube &&
+          current.facebook === nextFacebook
+        ) {
+          return current;
+        }
+
+        return {
+          ...current,
+          user: nextUser,
+          userId: nextUserId,
+          username: nextUsername,
+          email: nextEmail,
+          backendUserId: nextBackendUserId,
+          mastiBaseUserId: nextMastiBaseUserId,
+          name,
+          bio,
+          profileImage: avatar,
+          avatarUrl: avatar,
+          followers: nextFollowers,
+          followersCount: nextFollowersCount,
+          following: nextFollowing,
+          followingCount: nextFollowingCount,
+          isVerified: remoteVerified,
+          instagram: nextInstagram,
+          youtube: nextYoutube,
+          facebook: nextFacebook,
+          socialLinks,
+          profile: {
+            ...currentProfile,
+            ...remoteProfile,
+            name,
+            bio,
+            avatarUrl: avatar,
+            profileImage: avatar,
+            isVerified: remoteVerified,
+            socialLinks,
+          },
+        };
+      });
+      return;
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isProfile, selectedProfileLookupKey]);
+
+  refreshSelectedPublicProfileRef.current = () => refreshSelectedPublicProfile();
+
   // Public profile fields belong to MastiBase, not the viewer's local account.
   // Refresh them when another creator's profile opens so account B sees the
   // avatar and details account A saved, even when its feed video is stale.
@@ -9759,202 +10350,57 @@ useEffect(() => {
     if (!isProfile || !selectedUser || selectedProfileLookupCandidates.length === 0) {
       return;
     }
-
     let cancelled = false;
-    const targetIdentities = new Set(
-      selectedProfileLookupCandidates.map(normalizedIdentity).filter(Boolean),
-    );
-
-    const hydratePublicProfile = async () => {
-      for (const candidate of selectedProfileLookupCandidates) {
-        let remoteProfile: any;
-        try {
-          remoteProfile = await lookupMastiBaseUser(candidate);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (/not configured|HTTP (?:401|403|5\d\d)|failed to fetch|network request failed/i.test(message)) {
-            console.warn('[Profile] Public profile refresh is unavailable:', error);
-            break;
-          }
-          continue;
-        }
-
-        if (!remoteProfile) continue;
-        if (cancelled) return;
-
-        const remoteSocialLinks = remoteProfile.socialLinks ?? {};
-        const remoteAvatar = normalizeMastiAvatarUrl(
-          remoteProfile.avatarUrl ??
-            remoteProfile.profileImage ??
-            remoteProfile.profilePic ??
-            remoteProfile.profilePicture ??
-            remoteProfile.photoUrl ??
-            remoteProfile.photoURL ??
-            remoteProfile.profile?.avatarUrl ??
-            remoteProfile.profile?.profileImage,
-        );
-        const remoteName = String(
-          remoteProfile.name ?? remoteProfile.displayName ?? '',
-        ).trim();
-        const remoteHandle = String(
-          remoteProfile.username ?? remoteProfile.userName ?? '',
-        ).trim();
-        const nextAvatarCache = remoteAvatar
-          ? await rememberPublicProfileAvatar(remoteAvatar, [
-              ...selectedProfileLookupCandidates,
-              remoteProfile.id,
-              remoteProfile.mastiBaseUserId,
-              remoteProfile.username,
-              remoteProfile.userName,
-              remoteProfile.firebaseUid,
-              remoteProfile.authUid,
-              remoteProfile.uid,
-            ])
-          : null;
-        if (cancelled) return;
-        if (nextAvatarCache) setPublicProfileAvatarCache(nextAvatarCache);
-
-        const remoteVerified = parseMastiBaseVerifiedFlag(remoteProfile.isVerified);
-        const verifiedKeys = Array.from(
-          new Set([
-            ...Array.from(targetIdentities),
-            ...getVideoOwnerIdentities(remoteProfile),
-          ]),
-        );
-        if (verifiedKeys.length > 0) {
-          setHydratedVerifiedMap((previous) => {
-            const next = { ...previous };
-            let changed = false;
-            verifiedKeys.forEach((key) => {
-              if (next[key] !== remoteVerified) {
-                next[key] = remoteVerified;
-                changed = true;
-              }
-            });
-            return changed ? next : previous;
-          });
-        }
-
-        setSelectedUser((current: any) => {
-          if (!current) return current;
-          const currentIdentities = getVideoOwnerIdentities(current);
-          if (!currentIdentities.some((identity) => targetIdentities.has(identity))) {
-            return current;
-          }
-          const currentProfile = current.profile ?? {};
-
-          const avatar = remoteAvatar || normalizeMastiAvatarUrl(
-            currentProfile.avatarUrl ??
-              currentProfile.profileImage ??
-              current.profileImage ??
-              current.avatarUrl ??
-              current.profilePic,
-          );
-          const socialLinks = {
-            ...(currentProfile.socialLinks ?? {}),
-            ...(current.socialLinks ?? {}),
-            ...remoteSocialLinks,
-          };
-          const bio = String(
-            remoteProfile.bio ?? current.bio ?? currentProfile.bio ?? '',
-          ).trim();
-          const name = remoteName || current.name || currentProfile.name || '';
-
-          return {
-            ...current,
-            user: remoteHandle || current.user || current.userId || current.username,
-            userId: remoteHandle || current.userId || current.user || current.username,
-            username: remoteHandle || current.username || current.userId || current.user,
-            email: remoteProfile.email || current.email || currentProfile.email,
-            backendUserId:
-              remoteProfile.mastiBaseUserId ||
-              remoteProfile.id ||
-              current.backendUserId ||
-              current.mastiBaseUserId,
-            mastiBaseUserId:
-              remoteProfile.mastiBaseUserId ||
-              remoteProfile.id ||
-              current.mastiBaseUserId ||
-              current.backendUserId,
-            name,
-            bio,
-            profileImage: avatar,
-            avatarUrl: avatar,
-            followers:
-              remoteProfile.followersCount ??
-              current.followers ??
-              current.followersCount ??
-              currentProfile.followersCount,
-            followersCount:
-              remoteProfile.followersCount ??
-              current.followersCount ??
-              currentProfile.followersCount,
-            following:
-              remoteProfile.followingCount ??
-              current.following ??
-              current.followingCount ??
-              currentProfile.followingCount,
-            followingCount:
-              remoteProfile.followingCount ??
-              current.followingCount ??
-              currentProfile.followingCount,
-            isVerified: remoteVerified,
-            instagram:
-              remoteSocialLinks.instagram ||
-              current.instagram ||
-              currentProfile.socialLinks?.instagram ||
-              '',
-            youtube:
-              remoteSocialLinks.youtube ||
-              current.youtube ||
-              currentProfile.socialLinks?.youtube ||
-              '',
-            facebook:
-              remoteSocialLinks.facebook ||
-              current.facebook ||
-              currentProfile.socialLinks?.facebook ||
-              '',
-            socialLinks,
-            profile: {
-              ...currentProfile,
-              ...remoteProfile,
-              name,
-              bio,
-              avatarUrl: avatar,
-              profileImage: avatar,
-              isVerified: remoteVerified,
-              socialLinks,
-            },
-          };
-        });
-        return;
-      }
-    };
-
-    void hydratePublicProfile();
+    void refreshSelectedPublicProfile(() => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [isProfile, selectedProfileLookupKey]);
+  }, [isProfile, selectedProfileLookupKey, refreshSelectedPublicProfile]);
+
+  const refreshSelectedProfileFollows = useCallback(async () => {
+    if (!isProfile || !selectedUser) return;
+    const targetUserId = String(
+      selectedUser.user || selectedUser.userId || selectedUser.username || '',
+    ).trim();
+    if (!targetUserId || normalizedIdentity(targetUserId) === normalizedIdentity(userId)) return;
+    const cleanTarget = targetUserId.replace(/^@+/, '').trim();
+    const targetIdentities = Array.from(new Set([
+      targetUserId,
+      cleanTarget,
+      `@${cleanTarget}`,
+      cleanTarget.toLowerCase(),
+      `@${cleanTarget.toLowerCase()}`,
+      selectedUser.email,
+      selectedUser.backendUserId,
+      selectedUser.mastiBaseUserId,
+      selectedUser.uid,
+    ].filter(Boolean))) as string[];
+    const serverData = await fetchServerFollows(targetIdentities);
+    if (!serverData) return;
+    await reconcileServerFollowsInLocalStore(db, targetIdentities, serverData);
+  }, [isProfile, selectedUser, userId]);
+
+  refreshSelectedProfileFollowsRef.current = refreshSelectedProfileFollows;
 
   // Keep another user's profile follower/following totals live while the
   // profile is open. The follow documents use the same stable handle as the
   // follow button, so both devices see the same counts.
   useEffect(() => {
-    if (!isProfile || !selectedUser) {
-      setSelectedProfileCounts(null);
-      setSelectedProfileFollowersList([]);
-      setSelectedProfileFollowingList([]);
+    const activeSelectedUser = selectedUserRef.current;
+    if (!isProfile || !activeSelectedUser) {
+      setSelectedProfileCounts((prev) => (prev === null ? prev : null));
+      setSelectedProfileFollowersList((prev) => (prev.length === 0 ? prev : []));
+      setSelectedProfileFollowingList((prev) => (prev.length === 0 ? prev : []));
       return;
     }
 
     const targetUserId = String(
-      selectedUser.user || selectedUser.userId || selectedUser.username || '',
+      activeSelectedUser.user || activeSelectedUser.userId || activeSelectedUser.username || '',
     ).trim();
     if (!targetUserId || normalizedIdentity(targetUserId) === normalizedIdentity(userId)) {
-      setSelectedProfileCounts(null);
-      setSelectedProfileFollowersList([]);
-      setSelectedProfileFollowingList([]);
+      setSelectedProfileCounts((prev) => (prev === null ? prev : null));
+      setSelectedProfileFollowersList((prev) => (prev.length === 0 ? prev : []));
+      setSelectedProfileFollowingList((prev) => (prev.length === 0 ? prev : []));
       return;
     }
 
@@ -9966,10 +10412,10 @@ useEffect(() => {
       targetWithAt,
       cleanTarget.toLowerCase(),
       `@${cleanTarget.toLowerCase()}`,
-      selectedUser.email,
-      selectedUser.backendUserId,
-      selectedUser.mastiBaseUserId,
-      selectedUser.uid,
+      activeSelectedUser.email,
+      activeSelectedUser.backendUserId,
+      activeSelectedUser.mastiBaseUserId,
+      activeSelectedUser.uid,
     ].filter(Boolean))) as string[];
     const targetOwnerIdentities = new Set(
       targetIdentities.map(normalizedIdentity).filter(Boolean),
@@ -9977,7 +10423,14 @@ useEffect(() => {
     let followers = 0;
     let following = 0;
     const publishCounts = () => {
-      setSelectedProfileCounts({ userId: targetUserId, followers, following });
+      setSelectedProfileCounts((prev) =>
+        prev &&
+        prev.userId === targetUserId &&
+        prev.followers === followers &&
+        prev.following === following
+          ? prev
+          : { userId: targetUserId, followers, following },
+      );
     };
     const unsubscribeFollows = onSnapshot(collection(db, 'follows'), (snapshot) => {
       const followerDocs = snapshot.docs.filter((docSnap: any) => {
@@ -10011,8 +10464,14 @@ useEffect(() => {
       const dedupedFollowing = dedupeFollowDocs(followingDocs, 'followee', targetOwnerIdentities);
       followers = dedupedFollowers.records.length;
       following = dedupedFollowing.records.length;
-      setSelectedProfileFollowersList(dedupedFollowers.records);
-      setSelectedProfileFollowingList(dedupedFollowing.records);
+      const nextFollowerSig = followRecordsSignature(dedupedFollowers.records);
+      const nextFollowingSig = followRecordsSignature(dedupedFollowing.records);
+      setSelectedProfileFollowersList((prev) =>
+        followRecordsSignature(prev) === nextFollowerSig ? prev : dedupedFollowers.records,
+      );
+      setSelectedProfileFollowingList((prev) =>
+        followRecordsSignature(prev) === nextFollowingSig ? prev : dedupedFollowing.records,
+      );
       publishCounts();
       const allDups = [...dedupedFollowers.duplicateDocIds, ...dedupedFollowing.duplicateDocIds];
       if (allDups.length > 0) {
@@ -10025,17 +10484,14 @@ useEffect(() => {
     let cancelledProfileFollowSync = false;
     void fetchServerFollows(targetIdentities).then((serverData) => {
       if (cancelledProfileFollowSync || !serverData) return;
-      const records = [...serverData.followers, ...serverData.following];
-      if (records.length > 0) {
-        void hydrateFollowsIntoLocalStore(db, records, targetIdentities);
-      }
+      void reconcileServerFollowsInLocalStore(db, targetIdentities, serverData);
     });
 
     return () => {
       cancelledProfileFollowSync = true;
       unsubscribeFollows();
     };
-  }, [isProfile, selectedUser, userId]);
+  }, [isProfile, selectedProfileLookupKey, userId]);
 
   const notificationActorLabel = (notification: any) => {
     const placeholderLabels = new Set([
@@ -11179,87 +11635,101 @@ useEffect(() => {
   }, [showSearch]);
 
   // Search creators, videos and hashtags from the live MastiBase + user directory index.
-  useEffect(() => {
-    const query = searchQuery.trim();
+  searchQueryRef.current = searchQuery;
+  const executeLiveSearch = useCallback(async (isCancelled?: () => boolean) => {
+    const query = searchQueryRef.current.trim();
     const cleanDirQuery = query.replace(/^@+/, '');
     if (!showSearch || cleanDirQuery.length < 1) {
-      setRemoteSearchUsers([]);
-      setRemoteSearchVideos([]);
-      setRemoteSearchHashtags([]);
+      setRemoteSearchUsers((prev) => (prev.length === 0 ? prev : []));
+      setRemoteSearchVideos((prev) => (prev.length === 0 ? prev : []));
+      setRemoteSearchHashtags((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    try {
+      const [results, localDir] = await Promise.all([
+        cleanDirQuery.length >= 2
+          ? searchMastiBase(query, 'all')
+          : Promise.resolve({ users: [], videos: [], hashtags: [] }),
+        searchDirectoryUsers(cleanDirQuery, currentChatOwnerIds).catch(() => []),
+      ]);
+      if (isCancelled?.()) return;
+      const remoteMapped = (results.users || []).map((profile) => {
+        const resolvedId =
+          profile.username ||
+          profile.userName ||
+          profile.userId ||
+          profile.mastiBaseUserId ||
+          query;
+        return {
+          user: resolvedId,
+          userId: resolvedId,
+          name: profile.name || profile.username || profile.userName || resolvedId,
+          profileImage: profile.avatarUrl || profile.profileImage || '',
+          videoCount: 0,
+          backendUserId: profile.mastiBaseUserId || profile.id,
+          email: profile.email,
+          isVerified: parseMastiBaseVerifiedFlag(profile.isVerified),
+          profile,
+        };
+      });
+      const seenKeys = new Set<string>(
+        remoteMapped.map((u: any) => normalizedIdentity(u.backendUserId || u.email || u.userId)),
+      );
+      const dirMapped = (localDir || [])
+        .filter((u: DirectoryUser) => !seenKeys.has(normalizedIdentity(u.primaryId)))
+        .map((u: DirectoryUser) => ({
+          user: u.userId,
+          userId: u.userId,
+          name: u.name,
+          profileImage: u.avatar || '',
+          videoCount: 0,
+          backendUserId: u.mastiBaseUserId || u.primaryId,
+          email: u.email,
+          authUid: u.authUid,
+          isVerified: Boolean(u.isVerified),
+          profile: {
+            id: u.primaryId,
+            mastiBaseUserId: u.mastiBaseUserId || u.primaryId,
+            name: u.name,
+            userId: u.userId,
+            email: u.email,
+            avatarUrl: u.avatar,
+            isVerified: Boolean(u.isVerified),
+          },
+        }));
+      setRemoteSearchUsers([...dirMapped, ...remoteMapped]);
+      setRemoteSearchVideos(results.videos);
+      setRemoteSearchHashtags(results.hashtags);
+    } catch (_) {
+      if (!isCancelled?.()) {
+        setRemoteSearchUsers((prev) => (prev.length === 0 ? prev : []));
+        setRemoteSearchVideos((prev) => (prev.length === 0 ? prev : []));
+        setRemoteSearchHashtags((prev) => (prev.length === 0 ? prev : []));
+      }
+    }
+  }, [showSearch, currentChatOwnerIds]);
+
+  runSearchRef.current = executeLiveSearch;
+
+  useEffect(() => {
+    const cleanDirQuery = searchQuery.trim().replace(/^@+/, '');
+    if (!showSearch || cleanDirQuery.length < 1) {
+      setRemoteSearchUsers((prev) => (prev.length === 0 ? prev : []));
+      setRemoteSearchVideos((prev) => (prev.length === 0 ? prev : []));
+      setRemoteSearchHashtags((prev) => (prev.length === 0 ? prev : []));
       return;
     }
 
     let cancelled = false;
-    const timer = setTimeout(async () => {
-      try {
-        const [results, localDir] = await Promise.all([
-          cleanDirQuery.length >= 2
-            ? searchMastiBase(query, 'all')
-            : Promise.resolve({ users: [], videos: [], hashtags: [] }),
-          searchDirectoryUsers(cleanDirQuery, currentChatOwnerIds).catch(() => []),
-        ]);
-        if (cancelled) return;
-        const remoteMapped = (results.users || []).map((profile) => {
-          const resolvedId =
-            profile.username ||
-            profile.userName ||
-            profile.userId ||
-            profile.mastiBaseUserId ||
-            query;
-          return {
-            user: resolvedId,
-            userId: resolvedId,
-            name: profile.name || profile.username || profile.userName || resolvedId,
-            profileImage: profile.avatarUrl || profile.profileImage || '',
-            videoCount: 0,
-            backendUserId: profile.mastiBaseUserId || profile.id,
-            email: profile.email,
-            isVerified: parseMastiBaseVerifiedFlag(profile.isVerified),
-            profile,
-          };
-        });
-        const seenKeys = new Set<string>(
-          remoteMapped.map((u: any) => normalizedIdentity(u.backendUserId || u.email || u.userId)),
-        );
-        const dirMapped = (localDir || [])
-          .filter((u: DirectoryUser) => !seenKeys.has(normalizedIdentity(u.primaryId)))
-          .map((u: DirectoryUser) => ({
-            user: u.userId,
-            userId: u.userId,
-            name: u.name,
-            profileImage: u.avatar || '',
-            videoCount: 0,
-            backendUserId: u.mastiBaseUserId || u.primaryId,
-            email: u.email,
-            authUid: u.authUid,
-            isVerified: Boolean(u.isVerified),
-            profile: {
-              id: u.primaryId,
-              mastiBaseUserId: u.mastiBaseUserId || u.primaryId,
-              name: u.name,
-              userId: u.userId,
-              email: u.email,
-              avatarUrl: u.avatar,
-              isVerified: Boolean(u.isVerified),
-            },
-          }));
-        setRemoteSearchUsers([...dirMapped, ...remoteMapped]);
-        setRemoteSearchVideos(results.videos);
-        setRemoteSearchHashtags(results.hashtags);
-      } catch (_) {
-        if (!cancelled) {
-          setRemoteSearchUsers([]);
-          setRemoteSearchVideos([]);
-          setRemoteSearchHashtags([]);
-        }
-      }
+    const timer = setTimeout(() => {
+      void executeLiveSearch(() => cancelled);
     }, 450);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [searchQuery, showSearch]);
+  }, [searchQuery, showSearch, executeLiveSearch]);
 
   // Sounds has local categories as well as live search results, so show a
   // short circular loading state when the picker opens or its category changes.
@@ -11531,8 +12001,9 @@ useEffect(() => {
     return () => { cancelled = true; };
   }, [showMusicModal, discoverMusicSongs.length]);
 
-  // Followers and Following are both backed by live account data. Keep their
-  // list area in a loading state briefly whenever either modal opens.
+  // Followers and Following are both backed by live server + local data.
+  // Always reconcile fresh server follows when either modal opens and enrich
+  // any missing avatars, names, or blue-tick flags in the visible list.
   useEffect(() => {
     if (followersModalLoadingTimerRef.current) {
       clearTimeout(followersModalLoadingTimerRef.current);
@@ -11542,18 +12013,156 @@ useEffect(() => {
       setFollowersModalLoading(false);
       return;
     }
-    setFollowersModalLoading(true);
+    let cancelled = false;
+    const isViewingOther = Boolean(
+      selectedUser && normalizedIdentity(selectedUser.user || selectedUser.userId) !== normalizedIdentity(userId),
+    );
+    const hasExistingItems = showFollowers
+      ? (isViewingOther ? selectedProfileFollowersList.length > 0 : followersList.length > 0)
+      : (isViewingOther ? selectedProfileFollowingList.length > 0 : followingUsers.length > 0);
+    if (!hasExistingItems) {
+      setFollowersModalLoading(true);
+    }
+
+    Promise.allSettled([
+      refreshOwnFollowsRef.current(),
+      isViewingOther ? refreshSelectedProfileFollowsRef.current() : Promise.resolve(),
+    ]).finally(() => {
+      if (!cancelled) {
+        setFollowersModalLoading(false);
+      }
+    });
+
     followersModalLoadingTimerRef.current = setTimeout(() => {
-      setFollowersModalLoading(false);
+      if (!cancelled) setFollowersModalLoading(false);
       followersModalLoadingTimerRef.current = null;
-    }, 650);
+    }, 900);
+
+    const pollTimer = setInterval(() => {
+      void refreshOwnFollowsRef.current();
+      if (isViewingOther) void refreshSelectedProfileFollowsRef.current();
+    }, 15000);
+
     return () => {
+      cancelled = true;
+      clearInterval(pollTimer);
       if (followersModalLoadingTimerRef.current) {
         clearTimeout(followersModalLoadingTimerRef.current);
         followersModalLoadingTimerRef.current = null;
       }
     };
-  }, [showFollowers, showFollowing]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showFollowers, showFollowing, selectedUser?.user, selectedUser?.userId, userId]);
+
+  useEffect(() => {
+    if (!showFollowers && !showFollowing) return;
+    let cancelled = false;
+    const candidates: Array<{ lookup: string; key: string }> = [];
+    const pushCandidate = (val?: string) => {
+      const k = normalizedIdentity(val);
+      if (!k || k === 'usr_anonymous' || k === 'guest') return;
+      if (hydratedFollowModalUsers[k]) return;
+      if (!candidates.some((c) => c.key === k)) {
+        candidates.push({ lookup: String(val).trim(), key: k });
+      }
+    };
+
+    if (showFollowers) {
+      const src = selectedUser && normalizedIdentity(selectedUser.user || selectedUser.userId) !== normalizedIdentity(userId)
+        ? selectedProfileFollowersList
+        : followersList;
+      src.forEach((f: any) => {
+        const missingAvatar = !f?.followerPic;
+        const rawName = String(f?.followerName || '').trim().toLowerCase();
+        const genericName = !rawName || rawName === 'masti creator' || rawName === 'masti user' || normalizedIdentity(rawName) === normalizedIdentity(f?.followerId);
+        if (missingAvatar || genericName) {
+          pushCandidate(f?.followerEmail || f?.followerUid || f?.followerUserId || f?.followerId);
+        }
+      });
+    }
+    if (showFollowing) {
+      const isViewingOther = Boolean(
+        selectedUser && normalizedIdentity(selectedUser.user || selectedUser.userId) !== normalizedIdentity(userId),
+      );
+      if (isViewingOther) {
+        selectedProfileFollowingList.forEach((f: any) => {
+          const missingAvatar = !f?.followeePic;
+          const rawName = String(f?.followeeName || '').trim().toLowerCase();
+          const genericName = !rawName || rawName === 'masti creator' || rawName === 'masti user' || normalizedIdentity(rawName) === normalizedIdentity(f?.followeeId);
+          if (missingAvatar || genericName) {
+            pushCandidate(f?.followeeEmail || f?.followeeBackendId || f?.followeeId);
+          }
+        });
+      } else {
+        followingUsers.forEach((h) => {
+          const k = normalizedIdentity(h);
+          const rec = ownFollowingRecords.find((r: any) =>
+            [r.followeeId, r.followeeBackendId, r.followeeEmail, ...(r.followeeAliases || [])]
+              .map(normalizedIdentity)
+              .includes(k),
+          );
+          const missingAvatar = !rec?.followeePic;
+          const rawName = String(rec?.followeeName || '').trim().toLowerCase();
+          const genericName = !rawName || rawName === 'masti creator' || rawName === 'masti user' || normalizedIdentity(rawName) === k;
+          if (missingAvatar || genericName) {
+            pushCandidate(rec?.followeeEmail || rec?.followeeBackendId || rec?.followeeId || h);
+          }
+        });
+      }
+    }
+
+    if (candidates.length === 0) return;
+    void (async () => {
+      const updates: Record<string, any> = {};
+      const verifiedUpdates: Record<string, boolean> = {};
+      await Promise.allSettled(
+        candidates.slice(0, 12).map(async ({ lookup, key }) => {
+          const profile = await lookupMastiBaseUser(lookup).catch(() => null);
+          if (!profile || cancelled) return;
+          const avatar = normalizeMastiAvatarUrl(
+            profile.avatarUrl ?? profile.profileImage ?? profile.profilePic ?? profile.photoUrl ?? '',
+          );
+          const verified = parseMastiBaseVerifiedFlag(profile.isVerified);
+          const keys = Array.from(new Set([
+            key,
+            normalizedIdentity(profile.username),
+            normalizedIdentity(profile.userId),
+            normalizedIdentity(profile.email),
+            normalizedIdentity(profile.mastiBaseUserId),
+            normalizedIdentity(profile.id),
+          ].filter(Boolean)));
+          const info = {
+            user: profile.username || profile.userName || profile.userId || lookup,
+            userId: profile.username || profile.userName || profile.userId || lookup,
+            name: String(profile.name || profile.displayName || '').trim(),
+            profileImage: avatar,
+            email: profile.email,
+            backendUserId: profile.mastiBaseUserId || profile.id,
+            mastiBaseUserId: profile.mastiBaseUserId || profile.id,
+            isVerified: verified,
+            profile,
+          };
+          keys.forEach((k) => {
+            updates[k] = info;
+            verifiedUpdates[k] = verified;
+          });
+          if (avatar) {
+            void rememberPublicProfileAvatar(avatar, keys).then((nextCache) => {
+              if (!cancelled && nextCache) setPublicProfileAvatarCache(nextCache);
+            }).catch(() => {});
+          }
+        }),
+      );
+      if (cancelled || Object.keys(updates).length === 0) return;
+      setHydratedFollowModalUsers((prev) => ({ ...prev, ...updates }));
+      setHydratedVerifiedMap((prev) => ({ ...prev, ...verifiedUpdates }));
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showFollowers, showFollowing, followersList, ownFollowingRecords, followingUsers, selectedProfileFollowersList, selectedProfileFollowingList, selectedUser, userId]);
 
   // Keep Share typing instant with no loading overlay blocking keystrokes.
   useEffect(() => {
@@ -11774,11 +12383,18 @@ useEffect(() => {
     const targetFeedRef = activeTabRef.current ? followingFeedFlatListRef : feedFlatListRef;
     targetFeedRef.current?.scrollToOffset({ offset: 0, animated: true });
 
-    // Minimum 900ms so the PullToRefreshIndicator spinner is clearly visible like Instagram
-    const [refreshResult] = await Promise.all([
+    // Full live refresh: feed videos, server follows, verification status, ads config, with 900ms min spinner
+    const [feedOutcome] = await Promise.allSettled([
       refetchBackendVideos(),
+      refreshOwnFollowsRef.current(),
+      refreshOwnMastiBaseStatus(),
+      loadFeedAdsConfig(),
       new Promise(r => setTimeout(r, 900)),
     ]);
+    const refreshResult =
+      feedOutcome.status === 'fulfilled'
+        ? feedOutcome.value
+        : { isError: true, error: feedOutcome.reason };
     if (refreshResult.isError) {
       console.warn('[Feed] Manual refresh unavailable; keeping local videos:', refreshResult.error);
     } else {
@@ -11801,8 +12417,10 @@ useEffect(() => {
         safeMediaCall(videoRefs.current[refKey] || videoRefs.current[topItem.id], 'playAsync');
       }
     }, 60);
-  }, [refetchBackendVideos]);
+  }, [refetchBackendVideos, refreshOwnMastiBaseStatus, loadFeedAdsConfig]);
   const homePTR = usePullToRefresh(homeRefreshAsync);
+  const homeRefreshRef = useRef(homePTR.onRefresh);
+  homeRefreshRef.current = homePTR.onRefresh;
 
   // Use the same lightweight return path for every screen. Returning Home
   // should resume the current feed, not refresh/shuffle it like a pull-to-
@@ -12072,7 +12690,7 @@ useEffect(() => {
         backPressCountRef.current = 1;
         // Refresh home feed and reload latest videos
         try {
-          homePTR?.onRefresh?.();
+          homeRefreshRef.current?.();
           refetchBackendVideos?.();
         } catch (e) {
           console.warn('[BackPress] Refresh feed error:', e);
@@ -12110,7 +12728,7 @@ useEffect(() => {
     showCamera, recordingFlowStep,
     showChatScreen, showFollowers, showFollowing,
     showInbox, showFriends, showSearch, isProfile, isProfilePlayback, selectedUser,
-    homePTR, refetchBackendVideos, restoreHomeFeed, router.pathname,
+    refetchBackendVideos, restoreHomeFeed, router.pathname,
   ]);
   // ── End Android Back Navigation ─────────────────────────────────────────
 
@@ -12864,23 +13482,32 @@ useEffect(() => {
       let synced = writeSynced;
       let profileReadBackSucceeded = false;
       let readBackAvatarUrl = '';
+      let readBackVerified = false;
       try {
-        const readBack = await getMastiBaseProfile(email);
-        profileReadBackSucceeded = true;
-        readBackAvatarUrl = normalizeMastiAvatarUrl(
-          readBack.avatarUrl || readBack.profileImage || '',
-        );
-        const readBackValues = Object.fromEntries(
-          Object.entries(readBack).filter(([, value]) =>
-            value !== undefined && value !== null && value !== '',
-          ),
-        );
-        const writeSyncedValues = Object.fromEntries(
-          Object.entries(writeSynced).filter(([, value]) =>
-            value !== undefined && value !== null && value !== '',
-          ),
-        );
-        synced = { ...readBackValues, ...writeSyncedValues };
+        const readBack = await resolveOwnMastiBaseProfile({
+          mastiBaseUserId: writeSynced?.mastiBaseUserId || writeSynced?.id || mastiBaseUserId || undefined,
+          email,
+          firebaseUid: accountId,
+          userId: savedHandle,
+        });
+        if (readBack && !readBack.lookupFailed) {
+          profileReadBackSucceeded = true;
+          readBackVerified = parseMastiBaseVerifiedFlag(readBack.isVerified);
+          readBackAvatarUrl = normalizeMastiAvatarUrl(
+            readBack.avatarUrl || readBack.profileImage || '',
+          );
+          const readBackValues = Object.fromEntries(
+            Object.entries(readBack).filter(([, value]) =>
+              value !== undefined && value !== null && value !== '',
+            ),
+          );
+          const writeSyncedValues = Object.fromEntries(
+            Object.entries(writeSynced).filter(([, value]) =>
+              value !== undefined && value !== null && value !== '',
+            ),
+          );
+          synced = { ...readBackValues, ...writeSyncedValues };
+        }
       } catch (error) {
         console.warn('[Profile] MastiBase read-back failed after save:', error);
       }
@@ -12960,8 +13587,14 @@ useEffect(() => {
       setInstagram(syncedInstagram);
       setYoutube(syncedYoutube);
       setFacebook(syncedFacebook);
+      const resolvedVerified = profileReadBackSucceeded
+        ? (readBackVerified || parseMastiBaseVerifiedFlag(writeSynced?.isVerified))
+        : (parseMastiBaseVerifiedFlag(writeSynced?.isVerified) || isVerified === true);
+      if (profileReadBackSucceeded) {
+        ownVerificationFetchedRef.current = true;
+      }
       setMastiBaseUserId(syncedMastiBaseUserId);
-      setIsVerified(synced.isVerified === true);
+      setIsVerified(resolvedVerified);
       try {
         await saveProfileCoreRecord(accountId, {
           email,
@@ -12969,7 +13602,7 @@ useEffect(() => {
           username: syncedHandle,
           userId: syncedHandle,
           mastiBaseUserId: syncedMastiBaseUserId || '',
-          isVerified: synced.isVerified === true,
+          isVerified: resolvedVerified,
           bio: syncedBio,
           profileImage: appAvatar,
           profileImageSyncPending: nextProfileImageSyncPending,
@@ -14312,9 +14945,14 @@ useEffect(() => {
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const friendsPTR = usePullToRefresh(useCallback(async () => {
-    await queryClient.invalidateQueries({ queryKey: ['listChatConversations'] }).catch(() => {});
-    await new Promise(r => setTimeout(r, 400));
-  }, [queryClient]));
+    await Promise.allSettled([
+      queryClient.invalidateQueries({ queryKey: ['listChatConversations'] }),
+      refreshOwnFollowsRef.current(),
+      refetchBackendVideos(),
+      refreshOwnMastiBaseStatus(),
+      new Promise(r => setTimeout(r, 550)),
+    ]);
+  }, [queryClient, refetchBackendVideos, refreshOwnMastiBaseStatus]));
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const inboxPTR = usePullToRefresh(useCallback(async () => {
     await Promise.allSettled([
@@ -14635,11 +15273,38 @@ useEffect(() => {
     }
   }, [currentChatOwnerIds, currentMessagingId, refreshChatBlockStatus]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const profilePTR = usePullToRefresh(useCallback(async () => { await new Promise(r => setTimeout(r, 600)); }, []));
+  const profilePTR = usePullToRefresh(useCallback(async () => {
+    await Promise.allSettled([
+      refetchBackendVideos(),
+      refreshOwnMastiBaseStatus(),
+      refreshOwnFollowsRef.current(),
+      loadFeedAdsConfig(),
+      refreshSelectedPublicProfileRef.current(),
+      refreshSelectedProfileFollowsRef.current(),
+      new Promise(r => setTimeout(r, 650)),
+    ]);
+  }, [refetchBackendVideos, refreshOwnMastiBaseStatus, loadFeedAdsConfig]));
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const searchPTR = usePullToRefresh(useCallback(async () => { await new Promise(r => setTimeout(r, 600)); }, []));
+  const searchPTR = usePullToRefresh(useCallback(async () => {
+    await Promise.allSettled([
+      refetchBackendVideos(),
+      refreshOwnFollowsRef.current(),
+      runSearchRef.current(),
+      new Promise(r => setTimeout(r, 550)),
+    ]);
+  }, [refetchBackendVideos]));
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const commentsPTR = usePullToRefresh(useCallback(async () => { await new Promise(r => setTimeout(r, 600)); }, []));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const followersModalPTR = usePullToRefresh(useCallback(async () => {
+    await Promise.allSettled([
+      refetchBackendVideos(),
+      refreshOwnFollowsRef.current(),
+      refreshSelectedPublicProfileRef.current(),
+      refreshSelectedProfileFollowsRef.current(),
+      new Promise(r => setTimeout(r, 550)),
+    ]);
+  }, [refetchBackendVideos]));
 
   const handleHomePress = () => {
     const isOnSubScreen =
@@ -14792,9 +15457,11 @@ useEffect(() => {
       };
     });
 
-    const followerId =
+    const followerId = String(
+      mastiBaseUserId ||
       currentUser.email?.trim().toLowerCase() ||
-      currentUser.uid;
+      currentUser.uid,
+    ).trim();
     try {
       const response = normalizeMastiBaseActionResponse(await followMastiBaseCreator({
         followerId,
@@ -14937,8 +15604,10 @@ useEffect(() => {
         followeeId: remoteHandle,
         followeeName: target?.name || remoteHandle,
         followeePic: target?.profileImage || target?.avatarUrl || '',
+        followeeVerified: Boolean(target?.isVerified || isCreatorVerified(target)),
         followerName: name || userId,
         followerPic: profileImage || '',
+        followerVerified: Boolean(isVerified),
         followerUserId: userId,
         followerEmail: currentUser.email?.trim().toLowerCase() || undefined,
         followerUid: currentUser.uid,
@@ -14965,7 +15634,7 @@ useEffect(() => {
         await deleteDoc(followRef);
       }
 
-      void syncServerFollow({
+      await syncServerFollow({
         isFollowing: desiredFollowing,
         followerAliases: myKeys,
         followeeAliases: targetKeys,
@@ -19500,9 +20169,9 @@ useEffect(() => {
                 <View
                   ref={coverSliderTrackRef}
                   onLayout={(e) => {
-                    const lw = e.nativeEvent.layout.width;
+                    const lw = Math.round(e.nativeEvent.layout.width);
                     if (lw > 20) {
-                      setCoverSliderTrackWidth(lw);
+                      setCoverSliderTrackWidth((prev) => (Math.abs(prev - lw) >= 1 ? lw : prev));
                       coverSliderMetricsRef.current.width = lw;
                     }
                     coverSliderTrackRef.current?.measureInWindow?.((x: number, _y: number, mw: number) => {
@@ -20545,38 +21214,188 @@ const FiltersModal = () => {
     const currentUser = selectedUser || { user: userId, name, followers: ownFollowers, following: followingUsers.length };
     const displayUser = videos.find(v => v.user === currentUser.user) || currentUser;
 
+    const enrichFollowModalUser = (seed: any) => {
+      const candidateKeys = Array.from(
+        new Set(
+          [
+            seed.userId,
+            seed.user,
+            seed.username,
+            seed.id,
+            seed.email,
+            seed.backendUserId,
+            seed.mastiBaseUserId,
+            ...(Array.isArray(seed.aliases) ? seed.aliases : []),
+          ]
+            .map(normalizedIdentity)
+            .filter(Boolean),
+        ),
+      );
+      const matchedVideo = videos.find((v) =>
+        getVideoOwnerIdentities(v).some((k) => candidateKeys.includes(k)),
+      );
+      const matchedDir = liveDirectoryUsers.find((u: any) =>
+        [u.userId, u.user, u.email, u.mastiBaseUserId, u.primaryId, ...(u.aliases || [])]
+          .map(normalizedIdentity)
+          .some((k) => candidateKeys.includes(k)),
+      );
+      const hydrated = candidateKeys.map((k) => hydratedFollowModalUsers[k]).find(Boolean);
+      const cachedAvatar = findCachedPublicProfileAvatar(
+        publicProfileAvatarCache,
+        seed.backendUserId,
+        seed.mastiBaseUserId,
+        seed.email,
+        seed.userId,
+        seed.user,
+        hydrated?.backendUserId,
+        hydrated?.userId,
+        matchedDir?.mastiBaseUserId,
+        matchedDir?.userId,
+      );
+
+      const rawHandle = String(
+        hydrated?.userId ||
+          matchedDir?.userId ||
+          matchedVideo?.userId ||
+          matchedVideo?.user ||
+          seed.userId ||
+          seed.user ||
+          '',
+      ).trim();
+      const formattedHandle = rawHandle
+        ? (rawHandle.startsWith('@') || rawHandle.includes('@') ? rawHandle : `@${rawHandle}`)
+        : '@creator';
+
+      const isGenericName = (val: any) => {
+        const s = String(val ?? '').trim().toLowerCase();
+        return (
+          !s ||
+          s === 'masti creator' ||
+          s === 'masti user' ||
+          s === 'new user' ||
+          s === 'newuser' ||
+          s === 'creator' ||
+          s === 'user' ||
+          normalizedIdentity(s) === normalizedIdentity(formattedHandle)
+        );
+      };
+
+      const resolvedName =
+        [hydrated?.name, matchedDir?.name, matchedVideo?.name, seed.name]
+          .find((n) => n && !isGenericName(n)) ||
+        seed.name ||
+        formattedHandle;
+
+      const resolvedAvatar =
+        [
+          hydrated?.profileImage,
+          matchedDir?.avatar,
+          matchedDir?.profileImage,
+          seed.profileImage,
+          matchedVideo?.profileImage,
+          matchedVideo?.avatarUrl,
+          cachedAvatar,
+        ]
+          .map(normalizeMastiAvatarUrl)
+          .find(Boolean) || '';
+
+      const resolvedBackendId =
+        hydrated?.mastiBaseUserId ||
+        seed.mastiBaseUserId ||
+        seed.backendUserId ||
+        matchedDir?.mastiBaseUserId ||
+        matchedVideo?.backendUserId;
+      const resolvedEmail =
+        hydrated?.email ||
+        seed.email ||
+        matchedDir?.email ||
+        matchedVideo?.email;
+      const resolvedVerified = Boolean(
+        hydrated?.isVerified ??
+          seed.isVerified ??
+          matchedDir?.isVerified ??
+          matchedVideo?.isVerified,
+      );
+
+      return {
+        ...(matchedVideo || {}),
+        ...seed,
+        id: formattedHandle,
+        user: formattedHandle,
+        userId: formattedHandle,
+        username: formattedHandle,
+        name: resolvedName,
+        profileImage: resolvedAvatar,
+        avatarUrl: resolvedAvatar,
+        ...(resolvedEmail ? { email: resolvedEmail } : {}),
+        ...(resolvedBackendId ? { backendUserId: resolvedBackendId, mastiBaseUserId: resolvedBackendId } : {}),
+        isVerified: resolvedVerified,
+        profile: {
+          ...(matchedVideo?.profile || {}),
+          ...(hydrated?.profile || {}),
+          ...(seed.profile || {}),
+          username: formattedHandle,
+          name: resolvedName,
+          avatarUrl: resolvedAvatar,
+          profileImage: resolvedAvatar,
+          ...(resolvedEmail ? { email: resolvedEmail } : {}),
+          ...(resolvedBackendId ? { mastiBaseUserId: resolvedBackendId } : {}),
+          isVerified: resolvedVerified,
+        },
+      };
+    };
+
     const sourceFollowers = isOwn ? followersList : selectedProfileFollowersList;
     const rawUsers = type === 'followers'
-      ? sourceFollowers.map(f => ({
-          id: f.followerId,
-          user: f.followerId,
-          userId: f.followerUserId || f.followerId,
-          name: f.followerName || f.followerId,
-          profileImage: f.followerPic || '',
-        }))
+      ? sourceFollowers.map((f) =>
+          enrichFollowModalUser({
+            id: f.followerId,
+            user: f.followerId,
+            userId: f.followerUserId || f.followerId,
+            name: f.followerName || f.followerId,
+            profileImage: f.followerPic || '',
+            email: f.followerEmail,
+            backendUserId: f.followerUid,
+            mastiBaseUserId: f.followerUid,
+            isVerified: f.followerVerified,
+            aliases: f.followerAliases,
+          }),
+        )
       : isOwn
-        ? followingUsers.map(handle => {
+        ? followingUsers.map((handle) => {
             const key = normalizedIdentity(handle);
-            const matchedVideo = videos.find(v => getVideoOwnerIdentities(v).includes(key));
-            return matchedVideo || {
-              id: handle,
-              user: handle,
-              userId: handle.startsWith('@') ? handle : `@${handle}`,
-              name: handle,
-              profileImage: '',
-            };
+            const rec = ownFollowingRecords.find((r: any) =>
+              [r.followeeId, r.followeeBackendId, r.followeeEmail, ...(r.followeeAliases || [])]
+                .map(normalizedIdentity)
+                .includes(key),
+            );
+            return enrichFollowModalUser({
+              id: rec?.followeeId || handle,
+              user: rec?.followeeId || handle,
+              userId: rec?.followeeId || (handle.startsWith('@') ? handle : `@${handle}`),
+              name: rec?.followeeName || handle,
+              profileImage: rec?.followeePic || '',
+              email: rec?.followeeEmail,
+              backendUserId: rec?.followeeBackendId,
+              mastiBaseUserId: rec?.followeeBackendId,
+              isVerified: rec?.followeeVerified,
+              aliases: rec?.followeeAliases,
+            });
           })
-        : selectedProfileFollowingList.map(f => {
+        : selectedProfileFollowingList.map((f) => {
             const handle = f.followeeId || f.followeeBackendId || '';
-            const key = normalizedIdentity(handle);
-            const matchedVideo = videos.find(v => getVideoOwnerIdentities(v).includes(key));
-            return matchedVideo || {
+            return enrichFollowModalUser({
               id: handle,
               user: handle,
               userId: handle.startsWith('@') ? handle : `@${handle}`,
               name: f.followeeName || handle,
               profileImage: f.followeePic || '',
-            };
+              email: f.followeeEmail,
+              backendUserId: f.followeeBackendId,
+              mastiBaseUserId: f.followeeBackendId,
+              isVerified: f.followeeVerified,
+              aliases: f.followeeAliases,
+            });
           });
     const modalOwnerKeys = new Set(
       (isOwn
@@ -20615,11 +21434,23 @@ const FiltersModal = () => {
             </Text>
           </View>
           {/* ── SCROLLABLE LIST below the fixed header ── */}
-          <View style={{ flex: 1, position: 'relative' }}>
+          <View style={{ flex: 1, position: 'relative' }} {...followersModalPTR.pullHandlers}>
+            <PullToRefreshIndicator phase={followersModalPTR.phase} progress={followersModalPTR.progress} top={18} />
             <ScrollView
-              style={[{ flex: 1, marginBottom: 10 }, followersModalLoading && { opacity: 0 }]}
+              style={[{ flex: 1, marginBottom: 10 }, (followersModalLoading || followersModalPTR.refreshing) && { opacity: followersModalLoading ? 0 : 0.35 }]}
               alwaysBounceVertical
               overScrollMode="always"
+              onScroll={followersModalPTR.onScroll}
+              scrollEventThrottle={16}
+              refreshControl={
+                <RefreshControl
+                  refreshing={followersModalPTR.refreshing}
+                  onRefresh={followersModalPTR.onRefresh}
+                  tintColor="#ffffff"
+                  colors={['#ffffff']}
+                  progressBackgroundColor="#171717"
+                />
+              }
             >
               {users.length === 0 && !followersModalLoading && (
                 <View style={{ alignItems: 'center', justifyContent: 'center', paddingTop: 80, paddingHorizontal: 30 }}>
@@ -23475,7 +24306,8 @@ setShowCamera(true);
           </View>
 
           {/* Results */}
-          <View style={{ flex: 1, position: 'relative' }}>
+          <View style={{ flex: 1, position: 'relative' }} {...searchPTR.pullHandlers}>
+            <PullToRefreshIndicator phase={searchPTR.phase} progress={searchPTR.progress} top={18} />
             {searchTabLoading ? (
               <View style={{ flex: 1, backgroundColor: '#000', alignItems: 'center', justifyContent: 'center' }}>
                 <ActivityIndicator size="large" color="#fff" />
@@ -23485,6 +24317,19 @@ setShowCamera(true);
                 style={{ flex: 1 }}
                 contentContainerStyle={{ paddingBottom: Math.max(48, insets.bottom + 24), paddingTop: 12 }}
                 keyboardShouldPersistTaps="handled"
+                alwaysBounceVertical
+                overScrollMode="always"
+                onScroll={searchPTR.onScroll}
+                scrollEventThrottle={16}
+                refreshControl={
+                  <RefreshControl
+                    refreshing={searchPTR.refreshing}
+                    onRefresh={searchPTR.onRefresh}
+                    tintColor="#ffffff"
+                    colors={['#ffffff']}
+                    progressBackgroundColor="#171717"
+                  />
+                }
               >
                 {searchLoading && rawQuery.length >= 2 ? (
                   <View style={{ alignItems: 'center', marginTop: 80 }}>
@@ -29001,8 +29846,8 @@ setShowCamera(true);
               <View
                 style={styles.contentTabsBar}
                 onLayout={(e) => {
-                  const measuredWidth = e?.nativeEvent?.layout?.width;
-                  if (measuredWidth && measuredWidth > 0 && measuredWidth !== profileTabsBarWidth) {
+                  const measuredWidth = Math.round(e?.nativeEvent?.layout?.width ?? 0);
+                  if (measuredWidth > 0 && Math.abs(measuredWidth - profileTabsBarWidth) >= 1) {
                     setProfileTabsBarWidth(measuredWidth);
                   }
                 }}
@@ -29747,7 +30592,7 @@ setShowCamera(true);
                     }}
                     onScroll={(event) => {
                       homePTR.onScroll(event);
-                      setExpandedVideoDetailsId(null);
+                      setExpandedVideoDetailsId((prev) => (prev === null ? prev : null));
                       if (
                         Capacitor.isNativePlatform() &&
                         Capacitor.getPlatform() === 'android' &&

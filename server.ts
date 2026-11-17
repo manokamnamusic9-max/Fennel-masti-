@@ -240,16 +240,41 @@ interface FollowStoreRecord {
   followerUid?: string;
   followerName: string;
   followerPic: string;
+  followerVerified?: boolean;
   followerAliases: string[];
   followeeId: string;
   followeeBackendId?: string;
   followeeEmail?: string;
   followeeName: string;
   followeePic: string;
+  followeeVerified?: boolean;
   followeeAliases: string[];
   createdAt: string;
   updatedAt: string;
 }
+
+const isGenericFollowLabel = (val: unknown, handle?: unknown): boolean => {
+  const s = String(val ?? '').trim();
+  if (!s) return true;
+  const lower = s.replace(/^@+/, '').toLowerCase();
+  if (
+    lower === 'masti creator' ||
+    lower === 'masti user' ||
+    lower === 'new user' ||
+    lower === 'newuser' ||
+    lower === 'creator' ||
+    lower === 'user' ||
+    lower === 'guest' ||
+    lower === 'someone' ||
+    lower === 'unknown' ||
+    lower === 'anonymous' ||
+    lower === 'usr_anonymous'
+  ) {
+    return true;
+  }
+  const h = String(handle ?? '').trim().replace(/^@+/, '').toLowerCase();
+  return Boolean(h && lower === h);
+};
 
 const normFollowKey = (v: unknown): string =>
   String(v ?? '').trim().replace(/^@+/, '').toLowerCase();
@@ -470,6 +495,93 @@ const findDirectoryUserByAliases = (aliases: string[]): DirectoryUserRecord | un
   return Object.values(usersDirectory).find((u) =>
     u.aliases.some((a) => set.has(normalizeId(a))) || set.has(normalizeId(u.primaryId)),
   );
+};
+
+const enrichFollowRecordFromDirectory = (rec: FollowStoreRecord): FollowStoreRecord => {
+  const followerUser = findDirectoryUserByAliases([
+    ...(rec.followerAliases ?? []),
+    rec.followerUserId,
+    rec.followerId,
+    rec.followerEmail || '',
+    rec.followerUid || '',
+  ]);
+  const followeeUser = findDirectoryUserByAliases([
+    ...(rec.followeeAliases ?? []),
+    rec.followeeId,
+    rec.followeeBackendId || '',
+    rec.followeeEmail || '',
+  ]);
+
+  const next: FollowStoreRecord = { ...rec };
+
+  if (followerUser) {
+    const dirHandle = followerUser.userId && !PLACEHOLDER_USER_KEYS.has(normalizeId(followerUser.userId))
+      ? (followerUser.userId.startsWith('@') ? followerUser.userId : `@${followerUser.userId}`)
+      : '';
+    if (dirHandle && (!next.followerId || next.followerId.startsWith('usr_') || next.followerId.includes('@') && next.followerId.includes('.'))) {
+      next.followerId = dirHandle;
+      next.followerUserId = dirHandle;
+    }
+    if (followerUser.name && isGenericFollowLabel(next.followerName, next.followerId) && !isGenericFollowLabel(followerUser.name)) {
+      next.followerName = followerUser.name;
+    }
+    if (!next.followerPic && followerUser.avatar) {
+      next.followerPic = followerUser.avatar;
+    }
+    if (!next.followerEmail && followerUser.email) {
+      next.followerEmail = followerUser.email;
+    }
+    if (!next.followerUid && followerUser.authUid) {
+      next.followerUid = followerUser.authUid;
+    }
+    if (typeof followerUser.isVerified === 'boolean' && next.followerVerified === undefined) {
+      next.followerVerified = followerUser.isVerified;
+    }
+    next.followerAliases = Array.from(new Set([
+      ...(next.followerAliases ?? []),
+      ...(followerUser.aliases ?? []),
+      followerUser.primaryId,
+      followerUser.userId,
+      followerUser.email || '',
+      followerUser.authUid || '',
+      followerUser.mastiBaseUserId || '',
+    ].map(normFollowKey).filter(Boolean)));
+  }
+
+  if (followeeUser) {
+    const dirHandle = followeeUser.userId && !PLACEHOLDER_USER_KEYS.has(normalizeId(followeeUser.userId))
+      ? (followeeUser.userId.startsWith('@') ? followeeUser.userId : `@${followeeUser.userId}`)
+      : '';
+    if (dirHandle && (!next.followeeId || next.followeeId.startsWith('usr_') || (next.followeeId.includes('@') && next.followeeId.includes('.')))) {
+      next.followeeId = dirHandle;
+    }
+    if (followeeUser.name && isGenericFollowLabel(next.followeeName, next.followeeId) && !isGenericFollowLabel(followeeUser.name)) {
+      next.followeeName = followeeUser.name;
+    }
+    if (!next.followeePic && followeeUser.avatar) {
+      next.followeePic = followeeUser.avatar;
+    }
+    if (!next.followeeEmail && followeeUser.email) {
+      next.followeeEmail = followeeUser.email;
+    }
+    if (!next.followeeBackendId && followeeUser.mastiBaseUserId) {
+      next.followeeBackendId = followeeUser.mastiBaseUserId;
+    }
+    if (typeof followeeUser.isVerified === 'boolean' && next.followeeVerified === undefined) {
+      next.followeeVerified = followeeUser.isVerified;
+    }
+    next.followeeAliases = Array.from(new Set([
+      ...(next.followeeAliases ?? []),
+      ...(followeeUser.aliases ?? []),
+      followeeUser.primaryId,
+      followeeUser.userId,
+      followeeUser.email || '',
+      followeeUser.authUid || '',
+      followeeUser.mastiBaseUserId || '',
+    ].map(normFollowKey).filter(Boolean)));
+  }
+
+  return next;
 };
 
 const notifySseClients = (userId: string, data: any) => {
@@ -1919,10 +2031,13 @@ app.get('/api/follows', (req: Request, res: Response) => {
     return res.json({ success: true, followers: [], following: [] });
   }
   const querySet = new Set(queryKeys);
-  const followersMap = new Map<string, FollowStoreRecord>();
-  const followingMap = new Map<string, FollowStoreRecord>();
+  const followersList: FollowStoreRecord[] = [];
+  const followingList: FollowStoreRecord[] = [];
+  const seenFollowerAliases = new Set<string>();
+  const seenFolloweeAliases = new Set<string>();
 
-  followsStore.forEach((rec) => {
+  followsStore.forEach((rawRec) => {
+    const rec = enrichFollowRecordFromDirectory(rawRec);
     if (isSelfFollowRecord(rec)) return;
     const fAliases = Array.from(
       new Set(
@@ -1954,23 +2069,23 @@ app.get('/api/follows', (req: Request, res: Response) => {
     const matchesFollowee = tAliases.some((k) => querySet.has(k));
 
     if (matchesFollowee && !matchesFollower) {
-      const fKey = fAliases[0];
-      if (fKey && !querySet.has(fKey) && !followersMap.has(fKey)) {
-        followersMap.set(fKey, rec);
+      if (fAliases.length > 0 && !fAliases.some((k) => querySet.has(k)) && !fAliases.some((k) => seenFollowerAliases.has(k))) {
+        fAliases.forEach((k) => seenFollowerAliases.add(k));
+        followersList.push(rec);
       }
     }
     if (matchesFollower && !matchesFollowee) {
-      const tKey = tAliases[0];
-      if (tKey && !querySet.has(tKey) && !followingMap.has(tKey)) {
-        followingMap.set(tKey, rec);
+      if (tAliases.length > 0 && !tAliases.some((k) => querySet.has(k)) && !tAliases.some((k) => seenFolloweeAliases.has(k))) {
+        tAliases.forEach((k) => seenFolloweeAliases.add(k));
+        followingList.push(rec);
       }
     }
   });
 
   return res.json({
     success: true,
-    followers: Array.from(followersMap.values()),
-    following: Array.from(followingMap.values()),
+    followers: followersList,
+    following: followingList,
   });
 });
 
@@ -2037,7 +2152,7 @@ app.post('/api/follows/sync', (req: Request, res: Response) => {
     const nowIso = new Date().toISOString();
     const canonicalFollower = normFollowKey(record?.followerUserId || record?.followerId || fKeys[0]);
     const canonicalFollowee = normFollowKey(record?.followeeId || tKeys[0]);
-    const newRecord: FollowStoreRecord = {
+    const newRecord = enrichFollowRecordFromDirectory({
       id: `${canonicalFollower}__${canonicalFollowee}`,
       followerId: String(record?.followerId || `@${canonicalFollower}`),
       followerUserId: String(record?.followerUserId || record?.followerId || `@${canonicalFollower}`),
@@ -2045,16 +2160,18 @@ app.post('/api/follows/sync', (req: Request, res: Response) => {
       followerUid: record?.followerUid ? String(record.followerUid) : undefined,
       followerName: String(record?.followerName || record?.followerId || `@${canonicalFollower}`),
       followerPic: String(record?.followerPic || ''),
+      ...(typeof record?.followerVerified === 'boolean' ? { followerVerified: record.followerVerified } : {}),
       followerAliases: fKeys,
       followeeId: String(record?.followeeId || `@${canonicalFollowee}`),
       followeeBackendId: record?.followeeBackendId ? String(record.followeeBackendId) : undefined,
       followeeEmail: record?.followeeEmail ? String(record.followeeEmail) : undefined,
       followeeName: String(record?.followeeName || record?.followeeId || `@${canonicalFollowee}`),
       followeePic: String(record?.followeePic || ''),
+      ...(typeof record?.followeeVerified === 'boolean' ? { followeeVerified: record.followeeVerified } : {}),
       followeeAliases: tKeys,
       createdAt: String(record?.createdAt || nowIso),
       updatedAt: nowIso,
-    };
+    });
     followsStore.push(newRecord);
   }
 
@@ -2094,7 +2211,7 @@ app.post('/api/follows/migrate', (req: Request, res: Response) => {
       const nowIso = new Date().toISOString();
       const canonicalFollower = normFollowKey(raw.followerUserId || raw.followerId || fKeys[0]);
       const canonicalFollowee = normFollowKey(raw.followeeId || tKeys[0]);
-      followsStore.push({
+      followsStore.push(enrichFollowRecordFromDirectory({
         id: `${canonicalFollower}__${canonicalFollowee}`,
         followerId: String(raw.followerId || `@${canonicalFollower}`),
         followerUserId: String(raw.followerUserId || raw.followerId || `@${canonicalFollower}`),
@@ -2102,16 +2219,18 @@ app.post('/api/follows/migrate', (req: Request, res: Response) => {
         followerUid: raw.followerUid ? String(raw.followerUid) : undefined,
         followerName: String(raw.followerName || raw.followerId || `@${canonicalFollower}`),
         followerPic: String(raw.followerPic || ''),
+        ...(typeof raw.followerVerified === 'boolean' ? { followerVerified: raw.followerVerified } : {}),
         followerAliases: fKeys,
         followeeId: String(raw.followeeId || `@${canonicalFollowee}`),
         followeeBackendId: raw.followeeBackendId ? String(raw.followeeBackendId) : undefined,
         followeeEmail: raw.followeeEmail ? String(raw.followeeEmail) : undefined,
         followeeName: String(raw.followeeName || raw.followeeId || `@${canonicalFollowee}`),
         followeePic: String(raw.followeePic || ''),
+        ...(typeof raw.followeeVerified === 'boolean' ? { followeeVerified: raw.followeeVerified } : {}),
         followeeAliases: tKeys,
         createdAt: String(raw.createdAt || nowIso),
         updatedAt: nowIso,
-      });
+      }));
       changed = true;
     }
   });

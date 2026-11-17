@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 
 const PULL_ACTIVATE_OFFSET = 10;
 const PULL_TRIGGER_THRESHOLD = 72;
@@ -131,17 +131,25 @@ export const usePullToRefresh = (onRefreshFn?: () => Promise<void> | void) => {
     else if (phaseRef.current !== 'idle') updatePhase('idle', 0);
   }, [onRefresh, updatePhase]);
 
-  return {
-    refreshing,
-    phase,
-    progress,
-    onRefresh,
-    onScroll,
-    pullHandlers: {
+  const pullHandlers = useMemo(
+    () => ({
       onTouchStart,
       onTouchMove,
       onTouchEnd: finishTouchPull,
       onTouchCancel: finishTouchPull,
-    },
-  };
+    }),
+    [onTouchStart, onTouchMove, finishTouchPull],
+  );
+
+  return useMemo(
+    () => ({
+      refreshing,
+      phase,
+      progress,
+      onRefresh,
+      onScroll,
+      pullHandlers,
+    }),
+    [refreshing, phase, progress, onRefresh, onScroll, pullHandlers],
+  );
 };

@@ -123,6 +123,35 @@ export async function migrateLocalFollowsToServer(records: any[]) {
   } catch {}
 }
 
+const extractFollowerKeys = (rec: any): string[] =>
+  Array.from(
+    new Set(
+      [
+        rec?.followerUserId,
+        rec?.followerId,
+        rec?.followerEmail,
+        rec?.followerUid,
+        ...(Array.isArray(rec?.followerAliases) ? rec.followerAliases : []),
+      ]
+        .map(normKey)
+        .filter(Boolean),
+    ),
+  );
+
+const extractFolloweeKeys = (rec: any): string[] =>
+  Array.from(
+    new Set(
+      [
+        rec?.followeeId,
+        rec?.followeeBackendId,
+        rec?.followeeEmail,
+        ...(Array.isArray(rec?.followeeAliases) ? rec.followeeAliases : []),
+      ]
+        .map(normKey)
+        .filter(Boolean),
+    ),
+  );
+
 export async function hydrateFollowsIntoLocalStore(db: any, records: any[], ownerIdentities?: string[]) {
   if (!Array.isArray(records) || records.length === 0) return;
   const ownerSet = new Set((ownerIdentities ?? []).map(normKey).filter(Boolean));
@@ -133,6 +162,111 @@ export async function hydrateFollowsIntoLocalStore(db: any, records: any[], owne
     if (!fKey || !tKey || fKey === tKey) continue;
     if (ownerSet.size > 0 && ownerSet.has(fKey) && ownerSet.has(tKey)) continue;
     await setDoc(doc(db, 'follows', `${fKey}__${tKey}`), rec, { merge: true }).catch(() => {});
+  }
+}
+
+export async function reconcileServerFollowsInLocalStore(
+  db: any,
+  ownerIdentities: string[],
+  serverData: { followers: any[]; following: any[] },
+  excludedFolloweeKeys?: Set<string>,
+) {
+  const ownerSet = new Set((ownerIdentities ?? []).map(normKey).filter(Boolean));
+  if (ownerSet.size === 0 || !serverData) return;
+
+  const rawServerRecords = [
+    ...(Array.isArray(serverData.followers) ? serverData.followers : []),
+    ...(Array.isArray(serverData.following) ? serverData.following : []),
+  ];
+
+  const desiredByDocId = new Map<string, { data: any; fKeys: string[]; tKeys: string[] }>();
+  for (const rec of rawServerRecords) {
+    if (!rec || typeof rec !== 'object') continue;
+    const fKeys = extractFollowerKeys(rec);
+    const tKeys = extractFolloweeKeys(rec);
+    if (fKeys.length === 0 || tKeys.length === 0) continue;
+    if (fKeys.some((fk) => tKeys.includes(fk))) continue;
+    const isFollowerOwner = fKeys.some((fk) => ownerSet.has(fk));
+    const isFolloweeOwner = tKeys.some((tk) => ownerSet.has(tk));
+    if (isFollowerOwner && isFolloweeOwner) continue;
+    if (!isFollowerOwner && !isFolloweeOwner) continue;
+    if (isFollowerOwner && excludedFolloweeKeys && tKeys.some((tk) => excludedFolloweeKeys.has(tk))) {
+      continue;
+    }
+
+    const fKey = normKey(rec.followerUserId || rec.followerId || fKeys[0]);
+    const tKey = normKey(rec.followeeId || rec.followeeBackendId || tKeys[0]);
+    if (!fKey || !tKey) continue;
+    const docId = `${fKey}__${tKey}`;
+
+    const duplicateExisting = Array.from(desiredByDocId.entries()).find(([, entry]) => {
+      const sameFollower = entry.fKeys.some((k) => fKeys.includes(k));
+      const sameFollowee = entry.tKeys.some((k) => tKeys.includes(k));
+      return sameFollower && sameFollowee;
+    });
+    if (!duplicateExisting) {
+      desiredByDocId.set(docId, { data: { ...rec, id: docId }, fKeys, tKeys });
+    }
+  }
+
+  const existingById = new Map<string, any>();
+  try {
+    const snap = await getDocs(collection(db, 'follows'));
+    const deleteIds: string[] = [];
+
+    snap.docs.forEach((docSnap: any) => {
+      const id = String(docSnap?.id || '');
+      const data = typeof docSnap?.data === 'function' ? docSnap.data() : docSnap;
+      if (!data || typeof data !== 'object') {
+        if (id) deleteIds.push(id);
+        return;
+      }
+      if (id) existingById.set(id, data);
+      const fKeys = extractFollowerKeys(data);
+      const tKeys = extractFolloweeKeys(data);
+      const matchesOwner = fKeys.some((k) => ownerSet.has(k)) || tKeys.some((k) => ownerSet.has(k));
+      if (!matchesOwner) return;
+
+      const isSelf =
+        fKeys.some((k) => tKeys.includes(k)) ||
+        (fKeys.some((k) => ownerSet.has(k)) && tKeys.some((k) => ownerSet.has(k)));
+      if (isSelf) {
+        if (id) deleteIds.push(id);
+        return;
+      }
+
+      const matchingDesired = Array.from(desiredByDocId.entries()).find(
+        ([, entry]) =>
+          entry.fKeys.some((k) => fKeys.includes(k)) &&
+          entry.tKeys.some((k) => tKeys.includes(k)),
+      );
+      if (!matchingDesired || (id && matchingDesired[0] !== id)) {
+        if (id) deleteIds.push(id);
+      }
+    });
+
+    if (deleteIds.length > 0) {
+      await Promise.all(deleteIds.map((id) => deleteDoc(doc(db, 'follows', id)).catch(() => {})));
+    }
+  } catch (err) {
+    console.warn('[FollowAPI] Could not prune stale local follows:', err);
+  }
+
+  for (const [docId, entry] of desiredByDocId.entries()) {
+    const prev = existingById.get(docId);
+    if (
+      prev &&
+      prev.followerPic === entry.data.followerPic &&
+      prev.followeePic === entry.data.followeePic &&
+      prev.followerName === entry.data.followerName &&
+      prev.followeeName === entry.data.followeeName &&
+      prev.followerVerified === entry.data.followerVerified &&
+      prev.followeeVerified === entry.data.followeeVerified &&
+      prev.updatedAt === entry.data.updatedAt
+    ) {
+      continue;
+    }
+    await setDoc(doc(db, 'follows', docId), entry.data, { merge: true }).catch(() => {});
   }
 }
 

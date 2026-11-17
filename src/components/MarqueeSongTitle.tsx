@@ -44,7 +44,10 @@ export const MarqueeSongTitle: React.FC<MarqueeSongTitleProps> = ({
   return (
     <View
       style={[styles.container, style]}
-      onLayout={(e) => setContainerWidth(e.nativeEvent.layout.width)}
+      onLayout={(e) => {
+        const nextWidth = Math.round(e.nativeEvent.layout.width);
+        setContainerWidth((prev) => (Math.abs(prev - nextWidth) >= 1 ? nextWidth : prev));
+      }}
     >
       <View style={styles.scrollingWrap}>
         {textWidth > containerWidth ? (
@@ -67,7 +70,6 @@ export const MarqueeSongTitle: React.FC<MarqueeSongTitleProps> = ({
           <Text
             style={[styles.text, textStyle]}
             numberOfLines={1}
-            onLayout={(e) => setTextWidth(e.nativeEvent.layout.width)}
           >
             {text}
           </Text>
@@ -77,7 +79,10 @@ export const MarqueeSongTitle: React.FC<MarqueeSongTitleProps> = ({
       <Text
         style={[styles.text, textStyle, styles.measurer]}
         numberOfLines={1}
-        onLayout={(e) => setTextWidth(e.nativeEvent.layout.width)}
+        onLayout={(e) => {
+          const nextWidth = Math.round(e.nativeEvent.layout.width);
+          setTextWidth((prev) => (Math.abs(prev - nextWidth) >= 1 ? nextWidth : prev));
+        }}
       >
         {text}
       </Text>

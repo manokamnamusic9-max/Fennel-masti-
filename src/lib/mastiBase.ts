@@ -25,6 +25,12 @@ export interface MastiBaseAdsConfig {
   isUploadAllowed: boolean;
   isMaintenanceMode: boolean;
   isVerificationEnabled: boolean;
+  isMonetizationEnabled?: boolean;
+  isVirtualGiftingEnabled?: boolean;
+  isSubscriptionsEnabled?: boolean;
+  isBadgesEnabled?: boolean;
+  minWithdrawalAmount?: number;
+  earningRatePer1000Views?: number;
   announcementText: string;
   theme?: MastiBaseRemoteTheme;
   updatedAt?: string;
@@ -64,6 +70,64 @@ export const parseMastiBaseVerifiedFlag = (value: unknown): boolean => {
     return clean === 'true' || clean === '1' || clean === 'yes' || clean === 'verified';
   }
   return false;
+};
+
+export const parseMastiBaseMonetizationFlag = (raw: any): boolean | undefined => {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const nested = raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : {};
+  const monObj =
+    (raw.monetization && typeof raw.monetization === 'object' ? raw.monetization : null) ||
+    (nested.monetization && typeof nested.monetization === 'object' ? nested.monetization : null) ||
+    {};
+
+  const boolCandidates = [
+    raw.isEnabled,
+    raw.monetizationEnabled,
+    raw.isMonetized,
+    raw.monetized,
+    raw.viewfundEnabled,
+    raw.viewFundEnabled,
+    nested.isEnabled,
+    nested.monetizationEnabled,
+    nested.isMonetized,
+    nested.monetized,
+    nested.viewfundEnabled,
+    nested.viewFundEnabled,
+    monObj.isEnabled,
+    monObj.monetizationEnabled,
+    monObj.isMonetized,
+    monObj.enabled,
+  ];
+  for (const val of boolCandidates) {
+    if (typeof val === 'boolean') return val;
+    if (val === 1) return true;
+    if (val === 0) return false;
+    if (typeof val === 'string') {
+      const clean = val.trim().toLowerCase();
+      if (['true', '1', 'on', 'yes', 'active', 'enabled'].includes(clean)) return true;
+      if (['false', '0', 'off', 'no', 'disabled', 'inactive', 'suspended', 'blocked'].includes(clean)) return false;
+    }
+  }
+
+  const statusCandidates = [
+    raw.monetizationStatus,
+    raw.appSyncStatus,
+    raw.status,
+    nested.monetizationStatus,
+    nested.appSyncStatus,
+    nested.status,
+    monObj.monetizationStatus,
+    monObj.appSyncStatus,
+    monObj.status,
+  ];
+  for (const rawStatus of statusCandidates) {
+    const clean = String(rawStatus ?? '').trim().toLowerCase();
+    if (!clean) continue;
+    if (['active', 'enabled', 'on', 'monetized_active', 'monetized-active'].includes(clean)) return true;
+    if (['disabled', 'off', 'inactive', 'suspended', 'blocked', 'monetized_disabled', 'monetized-disabled'].includes(clean)) return false;
+  }
+
+  return undefined;
 };
 
 // ── Live MastiBase Cloud API Integration ──
@@ -1092,6 +1156,16 @@ const normalizeMastiBaseAdsConfig = (raw: any): MastiBaseAdsConfig => {
     isUploadAllowed: payload.isUploadAllowed !== false,
     isMaintenanceMode: Boolean(payload.isMaintenanceMode),
     isVerificationEnabled: payload.isVerificationEnabled !== false,
+    isMonetizationEnabled: payload.isMonetizationEnabled !== false,
+    isVirtualGiftingEnabled: Boolean(payload.isVirtualGiftingEnabled),
+    isSubscriptionsEnabled: Boolean(payload.isSubscriptionsEnabled),
+    isBadgesEnabled: Boolean(payload.isBadgesEnabled),
+    minWithdrawalAmount: Number.isFinite(Number(payload.minWithdrawalAmount))
+      ? Number(payload.minWithdrawalAmount)
+      : undefined,
+    earningRatePer1000Views: Number.isFinite(Number(payload.earningRatePer1000Views))
+      ? Number(payload.earningRatePer1000Views)
+      : undefined,
     announcementText:
       typeof payload.announcementText === 'string' ? payload.announcementText.trim() : '',
     theme,
@@ -1132,6 +1206,7 @@ export const getMastiBaseAdsConfig = async (): Promise<MastiBaseAdsConfig> => {
   return normalizeMastiBaseAdsConfig({
     isAdMobEnabled: true,
     isVerificationEnabled: true,
+    isMonetizationEnabled: true,
     testMode: false,
     adFrequency: 4,
     appId: MASTIBASE_DEFAULT_ADMOB_APP_ID,
@@ -1142,34 +1217,105 @@ export const getMastiBaseAdsConfig = async (): Promise<MastiBaseAdsConfig> => {
   });
 };
 
-export const getMastiBaseMonetization = async (email: string) => {
-  try {
-    const res = await fetch(`${API_BASE}/api/v1/social/monetization/${encodeURIComponent(email)}`, {
-      headers: apiHeaders(),
-    });
-    const data = await res.json();
-    if (data) {
+export const getMastiBaseMonetization = async (emailOrCandidates: string | string[]) => {
+  const candidates = Array.from(
+    new Set(
+      (Array.isArray(emailOrCandidates) ? emailOrCandidates : [emailOrCandidates])
+        .map((value) => String(value ?? '').trim())
+        .filter((value) => Boolean(value) && !/^(newuser|user|usr_anonymous|anonymous)$/i.test(value.replace(/^@+/, ''))),
+    ),
+  );
+
+  for (const identifier of candidates) {
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/social/monetization/${encodeURIComponent(identifier)}`, {
+        headers: apiHeaders(),
+        cache: 'no-store',
+      });
+      if (!res.ok) continue;
+      const raw = await res.json().catch(() => null);
+      if (!raw || raw.success === false) continue;
+
+      const nested = raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : {};
+      const monObj = raw.monetization && typeof raw.monetization === 'object' ? raw.monetization : {};
+      const merged = { ...monObj, ...nested, ...raw };
+      const parsedEnabled = parseMastiBaseMonetizationFlag(merged);
+      const isEnabled = parsedEnabled === true;
+      const walletBalance = Number(
+        merged.availableBalance ??
+          merged.available ??
+          merged.walletBalance ??
+          merged.balance ??
+          0,
+      ) || 0;
+      const totalEarnings = Number(
+        merged.totalEarnings ??
+          merged.totalEarned ??
+          merged.lifetimeEarnings ??
+          merged.total ??
+          0,
+      ) || 0;
+      const pendingBalance = Number(merged.pendingBalance ?? merged.pending ?? 0) || 0;
+      const rpm = Number(merged.rpm ?? merged.ratePerThousandViews ?? 0) || 0;
+      const monetizationStatus = String(
+        merged.monetizationStatus ??
+          merged.appSyncStatus ??
+          (isEnabled ? 'active' : 'disabled'),
+      ).trim().toLowerCase();
+
       return {
-        coins: Math.round((data.walletBalance || 0) * 10),
-        diamonds: Math.round((data.walletBalance || 0) / 2),
-        estimatedEarningsInr: data.walletBalance || 0,
-        eligibleForPayout: data.isEnabled ?? true,
-        minPayoutAmount: 500,
-        totalEarnings: data.totalEarnings || 0,
-        rpm: data.rpm || 15,
-        totalViews: data.totalViews || 0,
+        ...merged,
+        data: raw.data ?? merged,
+        monetization: raw.monetization ?? monObj,
+        success: true,
+        isEnabled,
+        monetizationEnabled: isEnabled,
+        monetizationStatus,
+        appSyncStatus: merged.appSyncStatus ?? (isEnabled ? 'MONETIZED_ACTIVE' : 'MONETIZED_DISABLED'),
+        statusMessage: String(merged.statusMessage || '').trim(),
+        isAdMobOnly: Boolean(merged.isAdMobOnly ?? !isEnabled),
+        viewfundEnabled: isEnabled,
+        eligibleForPayout: isEnabled,
+        coins: Math.round(walletBalance * 10),
+        diamonds: Math.round(walletBalance / 2),
+        estimatedEarningsInr: walletBalance,
+        walletBalance,
+        availableBalance: walletBalance,
+        pendingBalance,
+        minPayoutAmount: Number(merged.minWithdrawalAmount ?? merged.minPayoutAmount ?? 500) || 500,
+        totalEarnings,
+        rpm,
+        totalViews: Number(merged.totalViews ?? 0) || 0,
+        monetizedViews: Number(merged.monetizedViews ?? 0) || 0,
+        currency: String(merged.currency || 'INR'),
       };
+    } catch (err) {
+      console.warn('[MastiBase API] Could not load monetization:', err);
     }
-  } catch (err) {
-    console.warn('[MastiBase API] Could not load monetization:', err);
   }
+
   return {
+    success: false,
+    isEnabled: false,
+    monetizationEnabled: false,
+    monetizationStatus: 'disabled',
+    appSyncStatus: 'MONETIZED_DISABLED',
+    statusMessage: '',
+    isAdMobOnly: true,
+    viewfundEnabled: false,
     coins: 0,
     diamonds: 0,
     estimatedEarningsInr: 0,
+    walletBalance: 0,
+    availableBalance: 0,
+    pendingBalance: 0,
     eligibleForPayout: false,
     minPayoutAmount: 500,
     totalEarnings: 0,
+    rpm: 0,
+    totalViews: 0,
+    monetizedViews: 0,
+    currency: 'INR',
   };
 };
 
@@ -1181,28 +1327,20 @@ export const requestMastiBasePayout = async (accountIdOrPayload: any, amount?: n
   const method = payoutDetails?.accountNumber ? 'bank' : 'upi';
   const accountInfo = method === 'bank' ? JSON.stringify(payoutDetails) : (payoutDetails?.upiId || payoutDetails?.accountNumber || 'user@ybl');
 
-  try {
-    const res = await fetch(`${API_BASE}/api/v1/social/monetization/payout`, {
-      method: 'POST',
-      headers: apiHeaders(),
-      body: JSON.stringify({ userId: accountId, amount: payoutAmount, method, accountInfo, ...(isObj ? accountIdOrPayload : {}) }),
-    });
-    const data = await res.json();
-    if (data && data.success) {
-      return data;
-    }
-  } catch (err) {
-    console.warn('[MastiBase API] Payout request failed:', err);
+  const res = await fetch(`${API_BASE}/api/v1/social/monetization/payout`, {
+    method: 'POST',
+    headers: apiHeaders(),
+    body: JSON.stringify({ userId: accountId, amount: payoutAmount, method, accountInfo, ...(isObj ? accountIdOrPayload : {}) }),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data || data.success === false) {
+    throw new Error(
+      data?.error ||
+        data?.message ||
+        `Payout request rejected by MastiBase (HTTP ${res.status}).`,
+    );
   }
-
-  return {
-    success: true,
-    amount,
-    accountId,
-    requestedAt: new Date().toISOString(),
-    processAfter: new Date(Date.now() + 48 * 3600 * 1000).toISOString(),
-    status: 'pending',
-  };
+  return data;
 };
 
 const DEFAULT_INBOX_NOTIFICATIONS: any[] = [];
@@ -2169,33 +2307,55 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
       profileImage: '',
       avatar: '',
       socialLinks: {},
+      monetization: null,
+      monetizationEnabled: undefined,
     };
   }
   try {
     const res = await fetch(`${API_BASE}/api/v1/social/user/${encodeURIComponent(cleanIdentifier)}/synced-profile`, {
       headers: apiHeaders(),
+      cache: 'no-store',
     });
     const data = await res.json();
     if (data && data.success !== false) {
-      const userObj = data.user || data.data?.user || {};
-      const profileObj = data.profile || data.data?.profile || {};
-      const resolvedId = userObj.id || profileObj.id || data.mastiBaseUserId || '';
-      const resolvedEmail = userObj.email || profileObj.email || data.email || (cleanIdentifier.includes('@') ? cleanIdentifier : '');
+      const rootData = data.data && typeof data.data === 'object' ? data.data : {};
+      const userObj = data.user || rootData.user || {};
+      const profileObj = data.profile || rootData.profile || {};
+      const resolvedId = String(userObj.id || profileObj.id || rootData.mastiBaseUserId || data.mastiBaseUserId || '').trim();
+      const resolvedEmail = String(userObj.email || profileObj.email || rootData.email || data.email || (cleanIdentifier.includes('@') ? cleanIdentifier : '')).trim();
       const cleanAvatar = normalizeMastiAvatarUrl(
         userObj.avatarUrl ||
         profileObj.avatarUrl ||
+        rootData.avatarUrl ||
         data.avatarUrl ||
         data.profileImage ||
         ''
       );
-      const rawName = String(userObj.name || profileObj.name || data.name || '').trim();
+      const rawName = String(userObj.name || profileObj.name || rootData.name || data.name || '').trim();
       const rawUsername = String(
         userObj.username ||
         profileObj.username ||
+        rootData.username ||
         data.username ||
         (rawName.startsWith('@') ? rawName.replace(/^@+/, '') : '') ||
         (resolvedEmail ? resolvedEmail.split('@')[0] : cleanIdentifier.replace(/^@+/, ''))
       ).trim();
+      const resolvedVerified = [
+        userObj.isVerified,
+        rootData.user?.isVerified,
+        profileObj.isVerified,
+        rootData.profile?.isVerified,
+        rootData.isVerified,
+        data.isVerified,
+        userObj.verified,
+        profileObj.verified,
+        data.verified,
+        userObj.isBlueTick,
+        profileObj.isBlueTick,
+        data.isBlueTick,
+      ].some(parseMastiBaseVerifiedFlag);
+      const rawMonetization = rootData.monetization || data.monetization || userObj.monetization || profileObj.monetization || null;
+      const monetizationEnabled = parseMastiBaseMonetizationFlag(rawMonetization || rootData || data);
 
       const resolvedProfile = {
         id: resolvedId || resolvedEmail || cleanIdentifier,
@@ -2205,17 +2365,25 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
         username: rawUsername,
         userName: rawUsername ? `@${rawUsername.replace(/^@+/, '')}` : '',
         name: rawName || 'Masti Creator',
-        bio: userObj.bio ?? profileObj.bio ?? data.bio ?? '',
-        followersCount: Number(userObj.followersCount ?? profileObj.followersCount ?? data.followersCount ?? 0),
-        followingCount: Number(userObj.followingCount ?? profileObj.followingCount ?? data.followingCount ?? 0),
-        likesCount: Number(userObj.totalLikesReceived ?? profileObj.totalLikesReceived ?? data.totalLikes ?? 0),
-        isVerified: Boolean(userObj.isVerified ?? profileObj.isVerified ?? data.isVerified),
+        bio: userObj.bio ?? profileObj.bio ?? rootData.bio ?? data.bio ?? '',
+        followersCount: Number(userObj.followersCount ?? profileObj.followersCount ?? rootData.followersCount ?? data.followersCount ?? 0),
+        followingCount: Number(userObj.followingCount ?? profileObj.followingCount ?? rootData.followingCount ?? data.followingCount ?? 0),
+        likesCount: Number(userObj.totalLikesReceived ?? profileObj.totalLikesReceived ?? rootData.totalLikes ?? data.totalLikes ?? 0),
+        isVerified: resolvedVerified,
         avatarUrl: cleanAvatar,
         profileImage: cleanAvatar,
         avatar: cleanAvatar,
-        socialLinks: userObj.socialLinks || profileObj.socialLinks || data.socialLinks || {},
+        socialLinks: userObj.socialLinks || profileObj.socialLinks || rootData.socialLinks || data.socialLinks || {},
+        monetization: rawMonetization,
+        monetizationEnabled,
+        isSyntheticStub: Boolean(
+          resolvedEmail &&
+          resolvedEmail.endsWith('@mastiapp.io') &&
+          !cleanIdentifier.endsWith('@mastiapp.io') &&
+          !resolvedId.startsWith('usr_')
+        ),
       };
-      if (resolvedId || resolvedEmail) {
+      if ((resolvedId || resolvedEmail) && !resolvedProfile.isSyntheticStub) {
         saveMastiBaseUidMapping([cleanIdentifier], resolvedProfile);
       }
       return resolvedProfile;
@@ -2239,7 +2407,59 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
     profileImage: '',
     avatar: '',
     socialLinks: {},
+    monetization: null,
+    monetizationEnabled: undefined,
+    lookupFailed: true,
   };
+};
+
+export const resolveOwnMastiBaseProfile = async (identity: {
+  mastiBaseUserId?: string | null;
+  email?: string | null;
+  firebaseUid?: string | null;
+  userId?: string | null;
+  username?: string | null;
+}) => {
+  const cachedAliases = getCachedMastiBaseAliases([
+    identity.mastiBaseUserId,
+    identity.email,
+    identity.firebaseUid,
+    identity.userId,
+    identity.username,
+  ]);
+  const cachedUsrId = cachedAliases.find((a) => a.startsWith('usr_') && a !== 'usr_anonymous');
+  const rawEmail = String(identity.email || '').trim().toLowerCase();
+  const isSyntheticAuthEmail =
+    !rawEmail || rawEmail.endsWith('@masti.in') || rawEmail.endsWith('@phone.firebase.masti.in');
+  const rawHandle = String(identity.username || identity.userId || '').trim().replace(/^@+/, '');
+  const isPlaceholderHandle =
+    !rawHandle || /^(user|newuser|masti user|masti creator|creator)$/i.test(rawHandle) || /^user_[a-z0-9]+$/i.test(rawHandle);
+
+  const rawCandidates = [
+    identity.mastiBaseUserId,
+    cachedUsrId,
+    !isSyntheticAuthEmail ? rawEmail : '',
+    identity.firebaseUid,
+    isSyntheticAuthEmail ? rawEmail : '',
+    !isPlaceholderHandle ? rawHandle : '',
+  ]
+    .map((v) => String(v ?? '').trim())
+    .filter(Boolean);
+
+  const candidates = Array.from(new Set(rawCandidates));
+  if (candidates.length === 0) return null;
+
+  let fallbackProfile: any = null;
+  for (const cand of candidates) {
+    const profile: any = await getMastiBaseProfile(cand).catch(() => null);
+    if (!profile || profile.lookupFailed) continue;
+    if (!fallbackProfile) fallbackProfile = profile;
+    const hasRealUsrId = Boolean(profile.mastiBaseUserId && String(profile.mastiBaseUserId).startsWith('usr_'));
+    if (!profile.isSyntheticStub && (hasRealUsrId || profile.isVerified || (profile.email && !String(profile.email).endsWith('@mastiapp.io')))) {
+      return profile;
+    }
+  }
+  return fallbackProfile;
 };
 
 export const lookupMastiBaseUser = async (identifier: string) => {
@@ -2279,6 +2499,7 @@ export const syncMastiBaseUser = async (profileData: {
 
   let resolvedMastiBaseId = String(profileData.mastiBaseUserId || '').trim();
   let resolvedUser: any = null;
+  let detectedVerified = false;
 
   try {
     // 1. Ensure user exists and capture permanent mastiBaseUserId if firebaseUid is provided
@@ -2304,6 +2525,9 @@ export const syncMastiBaseUser = async (profileData: {
           loginData.mastiBaseUserId || loginData.user?.id || resolvedMastiBaseId || ''
         ).trim();
         resolvedUser = loginData.user || loginData;
+        if (parseMastiBaseVerifiedFlag(loginData.user?.isVerified ?? loginData.isVerified)) {
+          detectedVerified = true;
+        }
       }
     }
 
@@ -2339,6 +2563,9 @@ export const syncMastiBaseUser = async (profileData: {
     if (socialData?.data?.user) {
       resolvedUser = { ...(resolvedUser || {}), ...socialData.data.user };
       resolvedMastiBaseId = String(socialData.data.user.id || resolvedMastiBaseId || '').trim();
+      if (parseMastiBaseVerifiedFlag(socialData.data.user.isVerified ?? socialData.data?.isVerified)) {
+        detectedVerified = true;
+      }
     }
 
     // 3. Also call /api/auth/email-sync so auth-table name and avatarUrl match identically
@@ -2369,6 +2596,9 @@ export const syncMastiBaseUser = async (profileData: {
       if (emailData?.user) {
         resolvedUser = { ...(resolvedUser || {}), ...emailData.user };
         resolvedMastiBaseId = String(emailData.user.id || resolvedMastiBaseId || '').trim();
+        if (parseMastiBaseVerifiedFlag(emailData.user.isVerified ?? emailData.isVerified)) {
+          detectedVerified = true;
+        }
       }
     }
 
@@ -2399,7 +2629,7 @@ export const syncMastiBaseUser = async (profileData: {
       avatarUrl: finalAvatar,
       profileImage: finalAvatar,
       bio: resolvedUser?.bio ?? profileData.bio ?? '',
-      isVerified: Boolean(resolvedUser?.isVerified),
+      isVerified: detectedVerified || parseMastiBaseVerifiedFlag(resolvedUser?.isVerified),
       socialLinks: resolvedUser?.socialLinks || profileData.socialLinks || {},
       profile: resolvedUser || profileData,
     };
@@ -2839,6 +3069,7 @@ export default {
   createMastiBaseNotification,
   followMastiBaseCreator,
   getMastiBaseProfile,
+  resolveOwnMastiBaseProfile,
   lookupMastiBaseUser,
   syncMastiBaseUser,
   saveMastiBaseUidMapping,
