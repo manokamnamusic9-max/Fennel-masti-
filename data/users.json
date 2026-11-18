@@ -12,13 +12,20 @@
   },
   "usr_rajkali_owner": {
     "primaryId": "usr_rajkali_owner",
-    "userId": "Raj Kali Kumar",
-    "name": "Raj Kali Kumar",
-    "avatar": "",
+    "userId": "@rajkalikumar8789",
+    "name": "rajkalikumar8789",
+    "avatar": "https://masti-basen.lovable.app/uploads/mb_avatar_1794937509074_6edfe27c.jpg",
+    "email": "rajkalikumar8789@gmail.com",
+    "authUid": "EBihDXVKsUZ4WKHVrBi1ZGhPvCE2",
+    "mastiBaseUserId": "usr_rajkali_owner",
     "aliases": [
       "usr_rajkali_owner",
-      "raj kali kumar"
+      "raj kali kumar",
+      "ebihdxvksuz4wkhvrbi1zghpvce2",
+      "rajkalikumar8789@gmail.com",
+      "rajkalikumar8789"
     ],
-    "lastSeenAt": "2026-11-16T04:01:39.224Z"
+    "isVerified": true,
+    "lastSeenAt": "2026-11-18T15:34:38.752Z"
   }
 }

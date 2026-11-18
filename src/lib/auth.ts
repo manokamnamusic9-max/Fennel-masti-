@@ -15,6 +15,18 @@ import {
   signInWithRedirect,
   signOut,
 } from 'firebase/auth';
+import {
+  isMasterCreatorAdminIdentity,
+  MASTER_CREATOR_ADMIN_BIO,
+  MASTER_CREATOR_ADMIN_DEFAULT_DP,
+  MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+  MASTER_CREATOR_ADMIN_EMAIL,
+  MASTER_CREATOR_ADMIN_HANDLE,
+  MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+  MASTER_CREATOR_ADMIN_USERNAME,
+  readMasterAdminPermanentProfile,
+  saveMasterAdminPermanentProfile,
+} from './mastiBase';
 
 const app =
   getApps().length === 0
@@ -130,21 +142,44 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
       if (!savedDp) savedDp = localStorage.getItem('@masti_saved_profile_dp') || '';
     } catch {}
 
-    const rawHandle = String(
-      storedCore.userId ||
-        storedCore.username ||
-        storedProfile.userId ||
-        storedProfile.username ||
-        (email ? email.split('@')[0] : '') ||
-        (uid ? `user_${uid.substring(0, 6)}` : 'creator'),
-    )
-      .trim()
-      .replace(/^@+/, '');
+    const isMasterAdmin = isMasterCreatorAdminIdentity(
+      uid,
+      email,
+      storedCore.mastiBaseUserId,
+      storedProfile.mastiBaseUserId,
+      storedCore.userId,
+      storedProfile.userId,
+    );
+    const permanentAdmin = isMasterAdmin ? readMasterAdminPermanentProfile() : null;
 
-    const handleWithAt = !(!rawHandle || /^(user|newuser)$/i.test(rawHandle)) ? `@${rawHandle}` : '';
-    const displayName = String(storedCore.name || storedProfile.name || firebaseUser?.displayName || '').trim();
+    const rawHandle = isMasterAdmin
+      ? MASTER_CREATOR_ADMIN_USERNAME
+      : String(
+          storedCore.userId ||
+            storedCore.username ||
+            storedProfile.userId ||
+            storedProfile.username ||
+            (email ? email.split('@')[0] : '') ||
+            (uid ? `user_${uid.substring(0, 6)}` : 'creator'),
+        )
+          .trim()
+          .replace(/^@+/, '');
+
+    const handleWithAt = isMasterAdmin
+      ? MASTER_CREATOR_ADMIN_HANDLE
+      : !(!rawHandle || /^(user|newuser)$/i.test(rawHandle))
+        ? `@${rawHandle}`
+        : '';
+    const displayName = isMasterAdmin
+      ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+      : String(storedCore.name || storedProfile.name || firebaseUser?.displayName || '').trim();
     const candidateAvatar = String(
-      storedCore.profileImage || storedProfile.profileImage || savedDp || firebaseUser?.photoURL || '',
+      storedCore.profileImage ||
+        storedProfile.profileImage ||
+        savedDp ||
+        (isMasterAdmin ? permanentAdmin?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP : '') ||
+        firebaseUser?.photoURL ||
+        '',
     ).trim();
 
     const validAvatar =
@@ -152,12 +187,12 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
       /^https?:\/\//i.test(candidateAvatar) &&
       !/dicebear|bottts|robohash|images\.unsplash\.com\/photo-1534528741775/i.test(candidateAvatar)
         ? candidateAvatar
-        : '';
+        : (isMasterAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '');
 
     const loginBody: any = {
       firebaseUid: uid,
-      email,
-      name: handleWithAt || displayName || 'Masti Creator',
+      email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : email,
+      name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (handleWithAt || displayName || 'Masti Creator'),
       username: rawHandle || undefined,
     };
     if (validAvatar) loginBody.avatarUrl = validAvatar;
@@ -175,7 +210,9 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
       .json()
       .catch(() => null);
 
-    const resolvedMbId = String(loginJson?.mastiBaseUserId || loginJson?.user?.id || '').trim();
+    const resolvedMbId = isMasterAdmin
+      ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+      : String(loginJson?.mastiBaseUserId || loginJson?.user?.id || '').trim();
     if (resolvedMbId) {
       try {
         if (email) localStorage.setItem(`@masti_uid_map_${email}`, resolvedMbId);
@@ -194,13 +231,15 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
 
     if (email && (handleWithAt || validAvatar)) {
       const syncBody: any = {
-        email,
+        email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : email,
         userId: resolvedMbId || storedCore.mastiBaseUserId || email,
         firebaseUid: uid,
-        userName: handleWithAt || displayName || rawHandle,
-        name: handleWithAt || displayName || rawHandle,
+        userName: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (handleWithAt || displayName || rawHandle),
+        name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (handleWithAt || displayName || rawHandle),
         username: rawHandle || undefined,
-        bio: storedCore.bio ?? storedProfile.bio ?? '',
+        bio: isMasterAdmin
+          ? (storedCore.bio || storedProfile.bio || permanentAdmin?.bio || MASTER_CREATOR_ADMIN_BIO)
+          : (storedCore.bio ?? storedProfile.bio ?? ''),
       };
       if (validAvatar) {
         syncBody.userAvatar = validAvatar;
@@ -299,6 +338,30 @@ export const onAuthStateChanged = (_auth: any, callback: (user: any) => void) =>
 };
 
 export const signOutUser = async () => {
+  const prevUser = currentUser;
+  try {
+    const uid = String(prevUser?.uid || auth?.currentUser?.uid || '').trim();
+    const email = String(prevUser?.email || auth?.currentUser?.email || '').trim().toLowerCase();
+    if (isMasterCreatorAdminIdentity(uid, email)) {
+      const coreRaw = uid ? localStorage.getItem(`@masti_profile_core_${uid}`) : null;
+      const profRaw = uid ? localStorage.getItem(`@masti_profile_${uid}`) : null;
+      const core = coreRaw ? JSON.parse(coreRaw) : {};
+      const prof = profRaw ? JSON.parse(profRaw) : {};
+      const dp =
+        localStorage.getItem(`@masti_profile_dp_${uid}`) ||
+        core?.profileImage ||
+        prof?.profileImage ||
+        localStorage.getItem('@masti_saved_profile_dp') ||
+        '';
+      saveMasterAdminPermanentProfile({
+        bio: core?.bio || prof?.bio || MASTER_CREATOR_ADMIN_BIO,
+        profileImage: dp,
+        youtube: core?.youtube || prof?.youtube || '',
+        instagram: core?.instagram || prof?.instagram || '',
+        facebook: core?.facebook || prof?.facebook || '',
+      });
+    }
+  } catch {}
   currentUser = null;
   lastSyncAtByUid.clear();
   try {
@@ -332,35 +395,93 @@ export const loadOrCreateUserProfile = async (accountIdOrUser: any, savedData?: 
       : accountIdOrUser?.uid || accountIdOrUser?.id || 'creator_account';
   const userObj = typeof accountIdOrUser === 'object' && accountIdOrUser !== null ? accountIdOrUser : currentUser || {};
   let storedUser: any = {};
+  let storedCore: any = {};
+  let storedAccountDp = '';
   let savedGlobalDp = '';
   try {
     const raw = localStorage.getItem(`@masti_profile_${uid}`);
     if (raw) storedUser = JSON.parse(raw);
+    const rawCore = localStorage.getItem(`@masti_profile_core_${uid}`);
+    if (rawCore) storedCore = JSON.parse(rawCore);
+    storedAccountDp = localStorage.getItem(`@masti_profile_dp_${uid}`) || '';
     savedGlobalDp = localStorage.getItem('@masti_saved_profile_dp') || '';
   } catch {}
 
-  const rawDp = savedData?.profileImage || storedUser?.profileImage || savedGlobalDp || userObj?.photoURL || '';
-  const persistentDp = rawDp && !/dicebear|bottts|robohash/i.test(rawDp) ? rawDp : '';
+  const isMasterAdmin = isMasterCreatorAdminIdentity(
+    uid,
+    userObj?.email,
+    savedData?.email,
+    storedCore?.email,
+    storedUser?.email,
+    savedData?.mastiBaseUserId,
+    storedCore?.mastiBaseUserId,
+    storedUser?.mastiBaseUserId,
+  );
+  const permanentAdmin = isMasterAdmin ? readMasterAdminPermanentProfile() : null;
+
+  const rawDp =
+    savedData?.profileImage ||
+    storedCore?.profileImage ||
+    storedUser?.profileImage ||
+    storedAccountDp ||
+    (isMasterAdmin ? permanentAdmin?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP : '') ||
+    savedGlobalDp ||
+    userObj?.photoURL ||
+    '';
+  const persistentDp = rawDp && !/dicebear|bottts|robohash/i.test(rawDp)
+    ? rawDp
+    : (isMasterAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '');
   const merged = {
     accountId: uid,
     userId:
       savedData?.userId ||
+      storedCore?.userId ||
       storedUser?.userId ||
       (userObj.email ? `@${userObj.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`),
     username:
       savedData?.username ||
+      storedCore?.username ||
       storedUser?.username ||
       (userObj.email ? userObj.email.split('@')[0] : `user_${uid.slice(0, 6)}`),
-    name: savedData?.name || storedUser?.name || userObj.displayName || 'Masti Creator',
-    email: savedData?.email || storedUser?.email || userObj.email || '',
+    name: savedData?.name || storedCore?.name || storedUser?.name || userObj.displayName || 'Masti Creator',
+    email: savedData?.email || storedCore?.email || storedUser?.email || userObj.email || '',
     profileImageUploadUri: savedData?.profileImageUploadUri || storedUser?.profileImageUploadUri || null,
-    bio: savedData?.bio ?? storedUser?.bio ?? 'Short video creator on Masti 🇮🇳',
+    bio: savedData?.bio ?? storedCore?.bio ?? storedUser?.bio ?? 'Short video creator on Masti 🇮🇳',
     likes: savedData?.likes ?? storedUser?.likes ?? 0,
-    isVerified: Boolean(savedData?.isVerified ?? storedUser?.isVerified ?? false),
-    youtube: savedData?.youtube || storedUser?.youtube || '',
-    instagram: savedData?.instagram || storedUser?.instagram || '',
-    ...savedData,
+    isVerified: Boolean(savedData?.isVerified ?? storedCore?.isVerified ?? storedUser?.isVerified ?? false),
+    youtube: savedData?.youtube || storedCore?.youtube || storedUser?.youtube || '',
+    instagram: savedData?.instagram || storedCore?.instagram || storedUser?.instagram || '',
+    facebook: savedData?.facebook || storedCore?.facebook || storedUser?.facebook || '',
     ...storedUser,
+    ...savedData,
+    ...storedCore,
+    ...(isMasterAdmin
+      ? {
+          email: MASTER_CREATOR_ADMIN_EMAIL,
+          mastiBaseUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+          name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+          userId: MASTER_CREATOR_ADMIN_HANDLE,
+          username: MASTER_CREATOR_ADMIN_USERNAME,
+          isVerified: true,
+          bio:
+            savedData?.bio ||
+            storedCore?.bio ||
+            storedUser?.bio ||
+            permanentAdmin?.bio ||
+            MASTER_CREATOR_ADMIN_BIO,
+          youtube: savedData?.youtube || storedCore?.youtube || storedUser?.youtube || permanentAdmin?.youtube || '',
+          instagram: savedData?.instagram || storedCore?.instagram || storedUser?.instagram || permanentAdmin?.instagram || '',
+          facebook: savedData?.facebook || storedCore?.facebook || storedUser?.facebook || permanentAdmin?.facebook || '',
+          previousHandles: Array.from(
+            new Set([
+              MASTER_CREATOR_ADMIN_HANDLE,
+              '@rajkalikumar8789',
+              ...(Array.isArray(savedData?.previousHandles) ? savedData.previousHandles : []),
+              ...(Array.isArray(storedUser?.previousHandles) ? storedUser.previousHandles : []),
+            ]),
+          ),
+        }
+      : {}),
     followers:
       savedData?.followers === 1420 ||
       savedData?.followers === 1421 ||

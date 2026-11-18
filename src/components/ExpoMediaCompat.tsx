@@ -122,7 +122,7 @@ export const Video = forwardRef<any, any>((props, ref) => {
     } else {
       el.pause();
     }
-  }, [props.shouldPlay]);
+  }, [props.shouldPlay, uri]);
 
   useEffect(() => {
     return () => {

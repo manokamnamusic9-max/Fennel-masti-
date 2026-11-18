@@ -52,6 +52,13 @@ import {
   parseMastiBaseVerifiedFlag,
   requestMastiBasePayout,
   resolveOwnMastiBaseProfile,
+  isMasterCreatorAdminIdentity,
+  MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+  MASTER_CREATOR_ADMIN_EMAIL,
+  MASTER_CREATOR_ADMIN_HANDLE,
+  MASTER_CREATOR_ADMIN_LEGACY_ALIASES,
+  MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+  MASTER_CREATOR_ADMIN_USERNAME,
 } from '../lib/mastiBase';
 import {
   getSupportConversation,
@@ -871,7 +878,15 @@ const getFollowerCountForUser = async (email: string) => {
     const handle = String(profile.userId ?? profile.username ?? '').trim();
     const cleanHandle = handle.replace(/^@+/, '');
     const handleWithAt = `@${cleanHandle}`;
-    const targetIdentities = Array.from(new Set([handle, cleanHandle, handleWithAt, uid, email].filter(Boolean))) as string[];
+    const isAdminAccount = isMasterCreatorAdminIdentity(uid, email, handle, profile.mastiBaseUserId);
+    const targetIdentities = Array.from(new Set([
+      handle,
+      cleanHandle,
+      handleWithAt,
+      uid,
+      email,
+      ...(isAdminAccount ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
+    ].filter(Boolean))) as string[];
     if (targetIdentities.length > 0) {
       const followersSnapshot = await getDocs(
         targetIdentities.length === 1
@@ -1090,14 +1105,17 @@ export default function SettingsScreen() {
       }
     } catch {}
     const effectiveEmail = email || storedEmail;
+    const isMasterAdmin = isMasterCreatorAdminIdentity(uid, effectiveEmail, mastiBaseUserId, storedHandle);
+    const effectiveMbId = isMasterAdmin ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : mastiBaseUserId;
+    const effectiveHandle = isMasterAdmin ? MASTER_CREATOR_ADMIN_HANDLE : storedHandle;
     const candidates = Array.from(
       new Set(
-        [mastiBaseUserId, effectiveEmail, uid].filter(
+        [effectiveMbId, effectiveEmail, uid, ...(isMasterAdmin ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : [])].filter(
           (v) => Boolean(v) && !String(v).endsWith('@mastiapp.io'),
         ),
       ),
     );
-    return { uid, email: effectiveEmail, mastiBaseUserId, handle: storedHandle, candidates };
+    return { uid, email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : effectiveEmail, mastiBaseUserId: effectiveMbId, handle: effectiveHandle, candidates };
   };
 
   useEffect(() => {
@@ -1111,6 +1129,10 @@ export default function SettingsScreen() {
       } catch {}
       const ownId = getOwnMastiBaseIdentity();
       if (!ownId.uid && !ownId.email && !ownId.mastiBaseUserId) return;
+      if (isMasterCreatorAdminIdentity(ownId.uid, ownId.email, ownId.mastiBaseUserId, ownId.handle)) {
+        if (!disposed) setAccountVerified(true);
+        return;
+      }
       try {
         const profile: any = await resolveOwnMastiBaseProfile({
           mastiBaseUserId: ownId.mastiBaseUserId || undefined,
@@ -1778,18 +1800,27 @@ export default function SettingsScreen() {
           // Email and Firebase UID still identify the signed-in account.
         }
       }
-      const profileUsername = String(
-        accountProfile.userId ?? accountProfile.username ?? '',
-      ).trim().replace(/^@+/, '');
-      const profileName = String(
-        accountProfile.name ??
-          accountProfile.displayName ??
-          appAuth.currentUser?.displayName ??
-          '',
-      ).trim();
-      const mastiBaseProfileId = String(
-        accountProfile.mastiBaseUserId ?? accountProfile.mastiBaseId ?? '',
-      ).trim();
+      const isMasterAdminPayout = isMasterCreatorAdminIdentity(
+        uid,
+        email,
+        accountProfile.mastiBaseUserId,
+        accountProfile.userId,
+        accountProfile.username,
+      );
+      const profileUsername = isMasterAdminPayout
+        ? MASTER_CREATOR_ADMIN_USERNAME
+        : String(accountProfile.userId ?? accountProfile.username ?? '').trim().replace(/^@+/, '');
+      const profileName = isMasterAdminPayout
+        ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+        : String(
+            accountProfile.name ??
+              accountProfile.displayName ??
+              appAuth.currentUser?.displayName ??
+              '',
+          ).trim();
+      const mastiBaseProfileId = isMasterAdminPayout
+        ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+        : String(accountProfile.mastiBaseUserId ?? accountProfile.mastiBaseId ?? '').trim();
 
       const payoutResponse = await requestMastiBasePayout({
         // MastiBase withdrawal requests are keyed by the signed-in email.

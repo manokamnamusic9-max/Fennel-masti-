@@ -57,6 +57,8 @@ import * as FileSystem from 'expo-file-system';
 import Svg, { Circle, Path as SvgPath, Rect as SvgRect, Defs, LinearGradient as SvgLinearGradient, Stop as SvgStop } from 'react-native-svg';
 import { usePullToRefresh } from '../hooks/usePullToRefresh';
 import PullToRefreshIndicator from '../components/PullToRefreshIndicator';
+import InstagramProfileRefreshHeader, { InstagramRefreshHeader } from '../components/InstagramProfileRefreshHeader';
+import ReelsTabIcon from '../components/ReelsTabIcon';
 import LoginBottomSheet from '../components/LoginBottomSheet';
 import MarqueeSongTitle from '../components/MarqueeSongTitle';
 import { useSuccessToast } from '../components/SuccessToastProvider';
@@ -67,6 +69,7 @@ import {
   commentOnMastiBaseVideo,
   deleteMastiBaseVideo,
   getMastiBaseFeed,
+  getCachedMastiBaseFeedSync,
   getMastiBaseComments,
   getMastiBaseBookmarks,
   getMastiBaseAdsConfig,
@@ -101,6 +104,18 @@ import {
   saveLocalDeletedVideoIds,
   fetchServerDeletedVideoIds,
   isDeletedVideoRecord,
+  MASTER_CREATOR_ADMIN_EMAIL,
+  MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+  MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+  MASTER_CREATOR_ADMIN_HANDLE,
+  MASTER_CREATOR_ADMIN_USERNAME,
+  MASTER_CREATOR_ADMIN_BIO,
+  MASTER_CREATOR_ADMIN_DEFAULT_DP,
+  MASTER_CREATOR_ADMIN_LEGACY_ALIASES,
+  isMasterCreatorAdminIdentity,
+  isMasterCreatorAdminRecord,
+  readMasterAdminPermanentProfile,
+  saveMasterAdminPermanentProfile,
 } from '../lib/mastiBase';
 import {
   extractLinksFromVideoRecord,
@@ -530,6 +545,11 @@ const persistProfileImageDraft = async (
   await saveProfileCoreRecord(accountId, { profileImage: imageUri });
   try {
     localStorage.setItem('@masti_saved_profile_dp', imageUri);
+    localStorage.setItem('@masti_last_dp_uid', accountId);
+    localStorage.setItem(`@masti_profile_dp_${accountId}`, imageUri);
+    if (isMasterCreatorAdminIdentity(accountId)) {
+      saveMasterAdminPermanentProfile({ profileImage: imageUri });
+    }
   } catch {}
   const storageKey = `${PROFILE_STORAGE_PREFIX}${accountId}`;
   let snapshot: Record<string, any> = {};
@@ -911,7 +931,28 @@ const FeedLoadingPlaceholder = () => {
   );
 };
 
-const FEED_LOADING_MIN_MS = 4000;
+const FEED_LOADING_MIN_MS = 1600;
+const FEED_ERROR_BANNER_DELAY_MS = 1500;
+const DIRECTORY_USERS_CACHE_KEY = '@masti_directory_users_cache_v1';
+
+const readCachedDirectoryUsersSync = (): ChatListItem[] => {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(DIRECTORY_USERS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const writeCachedDirectoryUsersSync = (list: ChatListItem[]) => {
+  try {
+    if (typeof localStorage === 'undefined' || !Array.isArray(list)) return;
+    localStorage.setItem(DIRECTORY_USERS_CACHE_KEY, JSON.stringify(list));
+  } catch {}
+};
 
 const normalizedIdentity = (value: any) =>
   String(value ?? '').trim().replace(/^@+/, '').toLowerCase();
@@ -1957,13 +1998,27 @@ const BottomNav = ({ activeScreen, handleHomePress, setShowFriends, setShowInbox
     <TouchableOpacity style={styles.navItem} onPress={() => requireAuth(() => { setSelectedUser(null); setIsProfile(true); setShowFriends(false); setShowInbox(false); })}>
       {/* Profile tab: user ka real DP dikhao, robot kabhi nahi */}
       {(() => {
+        const currentUid = appAuth.currentUser?.uid || '';
+        const isCurrentAdmin = isMasterCreatorAdminIdentity(
+          currentUid,
+          appAuth.currentUser?.email,
+        );
         const navDp = (profileImage && !/dicebear|bottts|robohash/i.test(profileImage))
           ? profileImage
           : (() => {
               try {
-                const s = typeof window !== 'undefined' ? localStorage.getItem('@masti_saved_profile_dp') : null;
-                return (s && !/dicebear|bottts|robohash/i.test(s)) ? s : '';
-              } catch { return ''; }
+                if (typeof window === 'undefined') return '';
+                const perAcc = currentUid ? localStorage.getItem(`@masti_profile_dp_${currentUid}`) : null;
+                if (perAcc && !/dicebear|bottts|robohash/i.test(perAcc)) return perAcc;
+                const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+                const s = (currentUid && (!lastDpUid || lastDpUid === currentUid))
+                  ? localStorage.getItem('@masti_saved_profile_dp')
+                  : null;
+                if (s && !/dicebear|bottts|robohash/i.test(s)) return s;
+                return isCurrentAdmin ? (readMasterAdminPermanentProfile().profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP) : '';
+              } catch {
+                return isCurrentAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '';
+              }
             })();
         if (navDp) {
           return (
@@ -2810,7 +2865,7 @@ export default function App() {
   const [chatInput, setChatInput] = useState('');
   const [onlineAliasesMap, setOnlineAliasesMap] = useState<Record<string, boolean>>({});
   const [typingPeersMap, setTypingPeersMap] = useState<Record<string, number>>({});
-  const [liveDirectoryUsers, setLiveDirectoryUsers] = useState<ChatListItem[]>([]);
+  const [liveDirectoryUsers, setLiveDirectoryUsers] = useState<ChatListItem[]>(() => readCachedDirectoryUsersSync());
   const [liveIncomingFriendAliases, setLiveIncomingFriendAliases] = useState<string[]>([]);
   const [friendsTabSeenState, setFriendsTabSeenState] = useState<{
     accountKey: string;
@@ -3237,6 +3292,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const [hydratedFollowModalUsers, setHydratedFollowModalUsers] = useState<Record<string, any>>({});
   const authoritativeServerFollowingKeysRef = useRef<Set<string> | null>(null);
   const refreshOwnFollowsRef = useRef<() => Promise<void>>(async () => {});
+  const refreshFriendActivityRef = useRef<() => Promise<void>>(async () => {});
   const refreshSelectedPublicProfileRef = useRef<() => Promise<void>>(async () => {});
   const refreshSelectedProfileFollowsRef = useRef<() => Promise<void>>(async () => {});
   const runSearchRef = useRef<() => Promise<void>>(async () => {});
@@ -3671,8 +3727,19 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   }, [interactionDocId]);
   const [profileImage, setProfileImage] = useState<string>(() => {
     try {
-      const saved = localStorage.getItem('@masti_saved_profile_dp');
+      const curRaw = localStorage.getItem('@masti_current_user');
+      const cur = curRaw ? JSON.parse(curRaw) : null;
+      if (!cur?.uid) return '';
+      const perAcc = localStorage.getItem(`@masti_profile_dp_${cur.uid}`);
+      if (perAcc && !/dicebear|bottts|robohash/i.test(perAcc)) return perAcc;
+      const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+      const saved = (!lastDpUid || lastDpUid === cur.uid)
+        ? localStorage.getItem('@masti_saved_profile_dp')
+        : null;
       if (saved && !/dicebear|bottts|robohash/i.test(saved)) return saved;
+      if (isMasterCreatorAdminIdentity(cur.uid, cur.email)) {
+        return readMasterAdminPermanentProfile().profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP;
+      }
     } catch {}
     return '';
   });
@@ -3863,7 +3930,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
 
     const timer = setTimeout(
       () => setFeedErrorBannerReady(true),
-      FEED_LOADING_MIN_MS,
+      FEED_ERROR_BANNER_DELAY_MS,
     );
     return () => clearTimeout(timer);
   }, [feedLoadError]);
@@ -4830,13 +4897,12 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     return () => clearInterval(timer);
   }, [Object.keys(typingPeersMap).length]);
 
-  // Load live directory users when Friends or Inbox opens so ANY user can message ANY user
+  // Load live directory users on mount and whenever Search, Friends, or Inbox opens
   useEffect(() => {
-    if (!showFriends && !showInbox) return;
     let cancelled = false;
     void searchDirectoryUsers('', currentChatOwnerIds).then((users: DirectoryUser[]) => {
       if (cancelled) return;
-      setLiveDirectoryUsers(users.map((u) => chatParticipantFromProfile({
+      const mapped = users.map((u) => chatParticipantFromProfile({
         id: u.primaryId,
         messagingId: u.primaryId,
         mastiBaseUserId: u.mastiBaseUserId || u.primaryId,
@@ -4851,10 +4917,14 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         isVerified: u.isVerified,
         isOnline: u.isOnline,
         peerAliases: u.aliases,
-      })));
-    });
+      }));
+      if (mapped.length > 0) {
+        writeCachedDirectoryUsersSync(mapped);
+        setLiveDirectoryUsers(mapped);
+      }
+    }).catch(() => {});
     return () => { cancelled = true; };
-  }, [showFriends, showInbox, currentChatOwnerIds.join(',')]);
+  }, [showFriends, showInbox, showSearch, currentChatOwnerIds.join(',')]);
 
   const sendChatMessageMutation = useSendChatConversationMessage();
   const friendUsers = useMemo(() => {
@@ -4943,7 +5013,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     currentChatOwnerIds.join(','),
     showChatScreen,
   ]);
-  const [backendVideos, setBackendVideos] = useState<any[]>([]);
+  const [backendVideos, setBackendVideos] = useState<any[]>(() => getCachedMastiBaseFeedSync());
   const [adsConfig, setAdsConfig] = useState<MastiBaseAdsConfig | null>(null);
   const remoteTheme = adsConfig?.theme;
   const themePrimaryColor =
@@ -5040,6 +5110,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const isCreatorVerified = useCallback(
     (entity: any): boolean => {
       if (!isVerificationEnabled || !entity) return false;
+      if (isMasterCreatorAdminRecord(entity)) return true;
 
       const entityKeys = Array.from(
         new Set([
@@ -5170,32 +5241,17 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     try {
       const currentEmail = appAuth.currentUser?.email?.trim().toLowerCase();
       const viewerId = currentEmail || appAuth.currentUser?.uid || undefined;
-      const [feedResult, remoteBookmarks] = await Promise.all([
-        getMastiBaseFeed(1, 20, viewerId),
-        currentEmail
-          ? getMastiBaseBookmarks(currentEmail).catch((error) => {
-              console.warn('[Bookmarks] MastiBase saved list unavailable:', error);
-              return null;
-            })
-          : Promise.resolve(null),
-      ]);
+      const bookmarksPromise = currentEmail
+        ? getMastiBaseBookmarks(currentEmail).catch((error) => {
+            console.warn('[Bookmarks] MastiBase saved list unavailable:', error);
+            return null;
+          })
+        : Promise.resolve(null);
+      const feedResult = await getMastiBaseFeed(1, 20, viewerId);
       const fetchedVideos: any[] = Array.isArray(feedResult)
         ? feedResult
         : (Array.isArray((feedResult as any)?.videos) ? (feedResult as any).videos : []);
       setFeedLoadError(null);
-      if (Array.isArray(remoteBookmarks)) {
-        setRemoteBookmarkVideos(remoteBookmarks);
-      }
-      const remoteBookmarkIds = new Set<string>();
-      (remoteBookmarks || []).forEach((video) => {
-        const rawId = String(video.id || '').trim();
-        const cleanId = rawId.replace(/^db-/, '');
-        if (rawId) remoteBookmarkIds.add(rawId);
-        if (cleanId) {
-          remoteBookmarkIds.add(cleanId);
-          remoteBookmarkIds.add(`db-${cleanId}`);
-        }
-      });
       const selfKeys = new Set(
         [
           currentIdentityRef.current.userId,
@@ -5300,26 +5356,20 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         };
         fetchedVideos.forEach((video) => {
           const vId = String(video.id);
-          const clean = vId.replace(/^db-/, '');
           if (
             previous[vId] ||
-            previous[clean] ||
-            previous[`db-${clean}`] ||
+            previous[vId.replace(/^db-/, '')] ||
+            previous[`db-${vId.replace(/^db-/, '')}`] ||
             userSocial.saved?.[vId] ||
-            userSocial.saved?.[clean] ||
-            userSocial.saved?.[`db-${clean}`]
+            userSocial.saved?.[vId.replace(/^db-/, '')] ||
+            userSocial.saved?.[`db-${vId.replace(/^db-/, '')}`]
           ) {
-            markSaved(vId);
-          } else if (remoteBookmarks && (remoteBookmarkIds.has(vId) || remoteBookmarkIds.has(clean))) {
             markSaved(vId);
           } else if (typeof video.social?.isBookmarked === 'boolean' && video.social.isBookmarked) {
             markSaved(vId);
           } else if (video.isSaved) {
             markSaved(vId);
           }
-        });
-        (remoteBookmarks || []).forEach((video) => {
-          markSaved(String(video.id));
         });
         return next;
       });
@@ -5329,11 +5379,33 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
           const count = mastiBaseCount(video.social?.saves);
           if (count !== undefined) next[String(video.id)] = count;
         });
-        (remoteBookmarks || []).forEach((video) => {
-          const count = mastiBaseCount(video.social?.saves);
-          if (count !== undefined) next[String(video.id)] = count;
-        });
         return next;
+      });
+      void bookmarksPromise.then((resolvedBookmarks) => {
+        if (!Array.isArray(resolvedBookmarks)) return;
+        setRemoteBookmarkVideos(resolvedBookmarks);
+        if (resolvedBookmarks.length === 0) return;
+        setSavedVideos((previous) => {
+          const next = { ...previous };
+          resolvedBookmarks.forEach((video) => {
+            const rawId = String(video.id || '').trim();
+            const clean = rawId.replace(/^db-/, '');
+            if (rawId) next[rawId] = true;
+            if (clean) {
+              next[clean] = true;
+              next[`db-${clean}`] = true;
+            }
+          });
+          return next;
+        });
+        setSaveCounts((previous) => {
+          const next = { ...previous };
+          resolvedBookmarks.forEach((video) => {
+            const count = mastiBaseCount(video.social?.saves);
+            if (count !== undefined) next[String(video.id)] = count;
+          });
+          return next;
+        });
       });
       const ownFeedVerifiedMismatch = fetchedVideos.some((video) => {
         const videoKeys = [
@@ -5387,21 +5459,28 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     offlineGraceTimersRef.current[videoId] = setTimeout(() => {
       delete offlineGraceTimersRef.current[videoId];
       setFeedVideoStates((prev) => ({ ...prev, [videoId]: 'error' }));
-    // Keep the original black startup loader visible long enough for the
-    // first feed surface to mount before handing off to the video screen.
-    }, 3500);
+    }, 2000);
   }, []);
 
   const scheduleFeedVideoReady = useCallback((videoId: string) => {
     if (feedVideoEverReadyRef.current[videoId]) return;
-    if (feedVideoReadyTimersRef.current[videoId]) return;
 
     const startedAt = feedVideoLoadStartedAtRef.current[videoId] || Date.now();
-    // Keep the guarded minimum only for the first feed load. When a screen
-    // such as Inbox or Profile unmounts and remounts Home, a previously-ready
-    // video must not wait another five seconds before it can play.
     const minimumLoadingMs = feedInitialLoadingRef.current ? FEED_LOADING_MIN_MS : 0;
     const remainingMs = Math.max(0, minimumLoadingMs - (Date.now() - startedAt));
+    if (remainingMs === 0) {
+      if (feedVideoReadyTimersRef.current[videoId]) {
+        clearTimeout(feedVideoReadyTimersRef.current[videoId]);
+        delete feedVideoReadyTimersRef.current[videoId];
+      }
+      feedVideoEverReadyRef.current[videoId] = true;
+      finishInitialFeedLoading();
+      setFeedVideoStates((prev) => (
+        prev[videoId] === 'ready' ? prev : { ...prev, [videoId]: 'ready' }
+      ));
+      return;
+    }
+    if (feedVideoReadyTimersRef.current[videoId]) return;
     feedVideoReadyTimersRef.current[videoId] = setTimeout(() => {
       delete feedVideoReadyTimersRef.current[videoId];
       feedVideoEverReadyRef.current[videoId] = true;
@@ -5578,18 +5657,26 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       creatorHandleCandidates.some(
         (candidate) => normalizedIdentity(candidate) === normalizedIdentity(userId),
       );
+    const isMasterAdminVideo = isMasterCreatorAdminRecord(v);
+    const adminPerm = isMasterAdminVideo ? readMasterAdminPermanentProfile() : null;
     const isCurrentAccountVideo =
       sharesCurrentStableIdentity ||
-      (!hasStableVideoIdentity && sameHandle);
-    const creatorName = cleanDisplayName(
-      isCurrentAccountVideo
-        ? name || v.profile?.name || v.userName || v.userId
-        : v.profile?.name || v.userName || v.userId,
-      'Masti Creator',
-    );
-    const creatorId = isCurrentAccountVideo
-      ? currentAuthEmail || currentAuthUid || v.profile?.userId || v.userId || creatorName
-      : v.profile?.email || v.profile?.userId || v.userId || creatorName;
+      (!hasStableVideoIdentity && sameHandle) ||
+      (isMasterAdminVideo &&
+        isMasterCreatorAdminIdentity(currentAuthUid, currentAuthEmail, mastiBaseUserId));
+    const creatorName = isMasterAdminVideo
+      ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+      : cleanDisplayName(
+          isCurrentAccountVideo
+            ? name || v.profile?.name || v.userName || v.userId
+            : v.profile?.name || v.userName || v.userId,
+          'Masti Creator',
+        );
+    const creatorId = isMasterAdminVideo
+      ? MASTER_CREATOR_ADMIN_EMAIL
+      : isCurrentAccountVideo
+        ? currentAuthEmail || currentAuthUid || v.profile?.userId || v.userId || creatorName
+        : v.profile?.email || v.profile?.userId || v.userId || creatorName;
     const isBackendIdentity = (value: string) =>
       /^(usr_|med_|masti-)/i.test(value.replace(/^@+/, ''));
     const rawCreatorHandle =
@@ -5601,17 +5688,34 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       creatorHandleCandidates[0] ||
       creatorName;
     const backendCreatorHandle = formatProfileHandle(rawCreatorHandle);
-    const creatorHandle = isCurrentAccountVideo && userId
-      ? formatProfileHandle(userId)
-      : backendCreatorHandle;
-    const creatorSocialLinks = isCurrentAccountVideo
+    const creatorHandle = isMasterAdminVideo
+      ? MASTER_CREATOR_ADMIN_HANDLE
+      : isCurrentAccountVideo && userId
+        ? formatProfileHandle(userId)
+        : backendCreatorHandle;
+    const creatorSocialLinks = isMasterAdminVideo
       ? {
+          ...(adminPerm?.socialLinks || {}),
           ...(v.profile?.socialLinks || {}),
-          instagram,
-          youtube,
-          facebook,
+          ...(isCurrentAccountVideo
+            ? {
+                instagram: instagram || adminPerm?.instagram || v.profile?.socialLinks?.instagram || '',
+                youtube: youtube || adminPerm?.youtube || v.profile?.socialLinks?.youtube || '',
+                facebook: facebook || adminPerm?.facebook || v.profile?.socialLinks?.facebook || '',
+              }
+            : {}),
         }
-      : v.profile?.socialLinks || {};
+      : isCurrentAccountVideo
+        ? {
+            ...(v.profile?.socialLinks || {}),
+            instagram,
+            youtube,
+            facebook,
+          }
+        : v.profile?.socialLinks || {};
+    const resolvedPersistedProfileImage = isMasterAdminVideo
+      ? (persistedProfileImage || adminPerm?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP)
+      : persistedProfileImage;
     const backendVideoUrlForSongLookup =
       v.videoUrl ||
       v.cloudinaryUrl ||
@@ -5686,8 +5790,11 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     id: String(v.id),
     accountId: isCurrentAccountVideo
       ? currentAuthUid || currentAuthEmail || v.accountId || null
-      : v.profile?.email || v.accountId || null,
+      : isMasterAdminVideo
+        ? MASTER_CREATOR_ADMIN_EMAIL
+        : v.profile?.email || v.accountId || null,
     email:
+      (isMasterAdminVideo ? MASTER_CREATOR_ADMIN_EMAIL : '') ||
       (isCurrentAccountVideo ? currentAuthEmail : '') ||
       v.profile?.email ||
       v.userEmail ||
@@ -5709,19 +5816,25 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       v.firebaseUid ||
       (isCurrentAccountVideo ? currentAuthUid : undefined) ||
       undefined,
-    backendUserId: isCurrentAccountVideo
-      ? mastiBaseUserId || backendOwnerId
-      : backendOwnerId,
+    backendUserId: isMasterAdminVideo
+      ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+      : isCurrentAccountVideo
+        ? mastiBaseUserId || backendOwnerId
+        : backendOwnerId,
     user: creatorHandle,
     name: creatorName,
     userId: creatorHandle,
-    bio: isCurrentAccountVideo ? bio : v.profile?.bio || '',
+    bio: isMasterAdminVideo
+      ? (isCurrentAccountVideo ? (bio || adminPerm?.bio || MASTER_CREATOR_ADMIN_BIO) : (v.profile?.bio || adminPerm?.bio || MASTER_CREATOR_ADMIN_BIO))
+      : (isCurrentAccountVideo ? bio : v.profile?.bio || ''),
     profileImage: isCurrentAccountVideo && profileImage
       ? profileImage
-      : persistedProfileImage,
-    isVerified: isCurrentAccountVideo
-      ? (isVerified || (!ownVerificationFetchedRef.current && parseMastiBaseVerifiedFlag(v.profile?.isVerified ?? v.isVerified)))
-      : parseMastiBaseVerifiedFlag(v.profile?.isVerified ?? v.isVerified),
+      : resolvedPersistedProfileImage,
+    isVerified: isMasterAdminVideo
+      ? true
+      : isCurrentAccountVideo
+        ? (isVerified || (!ownVerificationFetchedRef.current && parseMastiBaseVerifiedFlag(v.profile?.isVerified ?? v.isVerified)))
+        : parseMastiBaseVerifiedFlag(v.profile?.isVerified ?? v.isVerified),
     isLiked: v.social?.isLiked === true,
     isFollowingCreator: v.social?.isFollowingCreator === true,
     followers: v.profile?.followersCount || 0,
@@ -9022,8 +9135,6 @@ useEffect(() => {
     const splashTimer = setTimeout(() => {
       setShowSplash(false);
       splashDoneRef.current = true;
-      // Keep the public MastiBase feed visible to signed-out visitors.
-      // Protected actions open the login sheet through requireAuth.
     }, 1800);
     return () => clearTimeout(splashTimer);
   }, []);
@@ -9164,13 +9275,7 @@ useEffect(() => {
       hydratedProfileUidRef.current = null;
       setProfileImageUploadUri(null);
       profileImageBeforeUploadRef.current = null;
-      const preservedSavedDp = (() => {
-        try {
-          const s = localStorage.getItem('@masti_saved_profile_dp');
-          return (s && !/dicebear|bottts|robohash/i.test(s)) ? s : '';
-        } catch { return ''; }
-      })();
-      setProfileImage(preservedSavedDp);
+      setProfileImage('');
       setProfileImageSyncPending(false);
       authInitRef.current = true;
       // Local inbox entries are account-scoped. Clear them before hydrating a
@@ -9204,7 +9309,11 @@ useEffect(() => {
         setYoutube('');
         setInstagram('');
         setFacebook('');
-        setVideos([]);
+        const cachedPublicFeed = getCachedMastiBaseFeedSync();
+        setBackendVideos(cachedPublicFeed);
+        if (cachedPublicFeed.length === 0) {
+          setVideos([]);
+        }
         setRemoteBookmarkVideos([]);
         setFollowingUsers([]);
         setFollowingUserAliases([]);
@@ -9225,6 +9334,7 @@ useEffect(() => {
         setSaveCounts({});
         setVideoThumbnailOverrides({});
         setVideoCoverPositions({});
+        void refetchBackendVideos();
         try {
           if (localStorage.getItem('@masti_just_logged_out') === '1') {
             localStorage.removeItem('@masti_just_logged_out');
@@ -9275,6 +9385,10 @@ useEffect(() => {
       let persistedYoutube = '';
       let persistedInstagram = '';
       let persistedFacebook = '';
+      let isMasterAdmin = isMasterCreatorAdminIdentity(accountId, user.email);
+      let masterAdminBackup: Record<string, any> | null = isMasterAdmin
+        ? readMasterAdminPermanentProfile()
+        : null;
       try {
         // Read all account-scoped local records in parallel so re-login renders immediately.
         const [raw, coreRecord, thumbnailOverridesRaw, coverPositionsRaw] = await Promise.all([
@@ -9315,6 +9429,15 @@ useEffect(() => {
             }
           } catch (_) {}
         }
+
+        isMasterAdmin = isMasterCreatorAdminIdentity(
+          accountId,
+          user.email,
+          saved?.email,
+          saved?.mastiBaseUserId,
+          saved?.userId,
+        );
+        masterAdminBackup = isMasterAdmin ? readMasterAdminPermanentProfile() : null;
 
         const { profile, usernameReassigned } = await loadOrCreateUserProfile(accountId, saved);
         const fs = profile as any;
@@ -9378,12 +9501,18 @@ useEffect(() => {
               candidate !== defaultHandle &&
               !isPlaceholderProfileHandle(candidate),
           );
-        persistedUserId = usernameReassigned
-          ? formatProfileHandle(profile.userId || defaultHandle)
-          : persistedHandleCandidates[0] ||
-            formatProfileHandle(profile.userId || defaultHandle);
-        persistedName = cleanDisplayName(value('name', saved.name ?? 'New User'));
-        persistedMastiBaseUserId = value('mastiBaseUserId', saved.mastiBaseUserId || null);
+        persistedUserId = isMasterAdmin
+          ? MASTER_CREATOR_ADMIN_HANDLE
+          : usernameReassigned
+            ? formatProfileHandle(profile.userId || defaultHandle)
+            : persistedHandleCandidates[0] ||
+              formatProfileHandle(profile.userId || defaultHandle);
+        persistedName = isMasterAdmin
+          ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+          : cleanDisplayName(value('name', saved.name ?? 'New User'));
+        persistedMastiBaseUserId = isMasterAdmin
+          ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+          : value('mastiBaseUserId', saved.mastiBaseUserId || null);
         // Logout/account switching can happen while the profile is loading.
         // Never apply the previous account's data after the account has changed.
         if (
@@ -9393,15 +9522,23 @@ useEffect(() => {
 
         setName(persistedName);
         setUserId(formatProfileHandle(persistedUserId));
-        if (usernameReassigned) {
+        if (usernameReassigned && !isMasterAdmin) {
           Alert.alert(
             'Username already in use',
             `Your old username was claimed by another account. We gave you ${formatProfileHandle(persistedUserId)} instead.`,
           );
         }
         setMastiBaseUserId(persistedMastiBaseUserId);
-        setIsVerified(value('isVerified', false) === true);
-        persistedBio = String(value('bio', saved.bio ?? '') ?? '');
+        if (isMasterAdmin) {
+          ownVerificationFetchedRef.current = true;
+          setIsVerified(true);
+        } else {
+          setIsVerified(value('isVerified', false) === true);
+        }
+        persistedBio = String(
+          value('bio', saved.bio ?? '') ||
+            (isMasterAdmin ? masterAdminBackup?.bio || MASTER_CREATOR_ADMIN_BIO : ''),
+        );
         setBio(persistedBio);
         const rawSavedProfileImage = value('profileImage', saved.profileImage ?? '');
         const savedProfileImage = normalizeMastiAvatarUrl(rawSavedProfileImage);
@@ -9439,16 +9576,31 @@ useEffect(() => {
             const perAcc = localStorage.getItem(`@masti_profile_dp_${accountId}`) || '';
             const cleanPerAcc = normalizeMastiAvatarUrl(perAcc);
             if (cleanPerAcc && !/images\.unsplash\.com\/photo-1534528741775/i.test(cleanPerAcc)) return cleanPerAcc;
-            const globalDp = localStorage.getItem('@masti_saved_profile_dp') || '';
-            const cleanGlobal = normalizeMastiAvatarUrl(globalDp);
-            return (cleanGlobal && !/images\.unsplash\.com\/photo-1534528741775/i.test(cleanGlobal)) ? cleanGlobal : '';
-          } catch { return ''; }
+            const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+            if (!lastDpUid || lastDpUid === accountId) {
+              const globalDp = localStorage.getItem('@masti_saved_profile_dp') || '';
+              const cleanGlobal = normalizeMastiAvatarUrl(globalDp);
+              if (cleanGlobal && !/images\.unsplash\.com\/photo-1534528741775/i.test(cleanGlobal)) return cleanGlobal;
+            }
+            return isMasterAdmin
+              ? (masterAdminBackup?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP)
+              : '';
+          } catch {
+            return isMasterAdmin
+              ? (masterAdminBackup?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP)
+              : '';
+          }
         })();
-        candidateHydratedDp = savedPendingProfileImage || savedProfileImage || accountSavedDp;
+        candidateHydratedDp =
+          savedPendingProfileImage ||
+          savedProfileImage ||
+          accountSavedDp ||
+          (isMasterAdmin ? masterAdminBackup?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP : '');
         if (candidateHydratedDp) {
           setProfileImage(candidateHydratedDp);
           try {
             localStorage.setItem('@masti_saved_profile_dp', candidateHydratedDp);
+            localStorage.setItem('@masti_last_dp_uid', accountId);
             localStorage.setItem(`@masti_profile_dp_${accountId}`, candidateHydratedDp);
           } catch {}
         }
@@ -9461,22 +9613,42 @@ useEffect(() => {
           persistedMastiBaseUserId,
           profile.mastiBaseUserId,
           profile.id,
+          ...(isMasterAdmin ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
         ]).then((cache) => {
           if (cache) setPublicProfileAvatarCache(cache);
         });
         setProfileImageSyncPending(profile.profileImageSyncPending === true);
-        persistedYoutube = String(value('youtube', saved.youtube ?? '') ?? '');
-        persistedInstagram = String(value('instagram', saved.instagram ?? '') ?? '');
-        persistedFacebook = String(value('facebook', saved.facebook ?? '') ?? '');
+        persistedYoutube = String(
+          value('youtube', saved.youtube ?? '') ||
+            (isMasterAdmin ? masterAdminBackup?.youtube || '' : ''),
+        );
+        persistedInstagram = String(
+          value('instagram', saved.instagram ?? '') ||
+            (isMasterAdmin ? masterAdminBackup?.instagram || '' : ''),
+        );
+        persistedFacebook = String(
+          value('facebook', saved.facebook ?? '') ||
+            (isMasterAdmin ? masterAdminBackup?.facebook || '' : ''),
+        );
         setYoutube(persistedYoutube);
         setInstagram(persistedInstagram);
         setFacebook(persistedFacebook);
+        if (isMasterAdmin) {
+          saveMasterAdminPermanentProfile({
+            bio: persistedBio,
+            profileImage: candidateHydratedDp || MASTER_CREATOR_ADMIN_DEFAULT_DP,
+            youtube: persistedYoutube,
+            instagram: persistedInstagram,
+            facebook: persistedFacebook,
+          });
+        }
         const rawPreviousHandles = value('previousHandles', saved.previousHandles ?? []);
         const restoredPreviousHandles = Array.from(
           new Set(
             [
               ...(Array.isArray(rawPreviousHandles) ? rawPreviousHandles : []),
               persistedUserId,
+              ...(isMasterAdmin ? [MASTER_CREATOR_ADMIN_HANDLE, '@rajkalikumar8789'] : []),
             ]
               .map((h) => formatProfileHandle(h))
               .filter((h) => Boolean(h) && !isPlaceholderProfileHandle(h)),
@@ -9625,15 +9797,18 @@ useEffect(() => {
 
         // Background MastiBase profile reconciliation + remote hydration so all account
         // data (name, handle, DP, bio, social links, verification, counts) is immediately up to date.
-        const effectiveSyncEmail =
-          user.email?.trim().toLowerCase() ||
-          String(saved?.email || '').trim().toLowerCase() ||
-          `${accountId}@masti.in`;
-        const reconcileHandle = formatProfileHandle(persistedUserId);
+        const effectiveSyncEmail = isMasterAdmin
+          ? MASTER_CREATOR_ADMIN_EMAIL
+          : user.email?.trim().toLowerCase() ||
+            String(saved?.email || '').trim().toLowerCase() ||
+            `${accountId}@masti.in`;
+        const reconcileHandle = isMasterAdmin
+          ? MASTER_CREATOR_ADMIN_HANDLE
+          : formatProfileHandle(persistedUserId);
         const hasRealHandle =
           Boolean(reconcileHandle) && !isPlaceholderProfileHandle(reconcileHandle);
-        const reconcileName = persistedName;
-        const reconcileBio = persistedBio.trim();
+        const reconcileName = isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : persistedName;
+        const reconcileBio = (persistedBio || (isMasterAdmin ? MASTER_CREATOR_ADMIN_BIO : '')).trim();
         const reconcileSocial = {
           instagram: persistedInstagram.trim(),
           youtube: persistedYoutube.trim(),
@@ -9644,6 +9819,11 @@ useEffect(() => {
         if (effectiveSyncEmail) {
           void (async () => {
             try {
+              let effectiveName = reconcileName;
+              let effectiveHandle = reconcileHandle;
+              let effectiveHasRealHandle = hasRealHandle;
+              let effectiveBio = reconcileBio;
+              const effectiveSocial = { ...reconcileSocial };
               let remoteDpUrl =
                 candidateHydratedDp && /^https?:\/\//i.test(candidateHydratedDp)
                   ? normalizeMastiAvatarUrl(candidateHydratedDp)
@@ -9657,10 +9837,10 @@ useEffect(() => {
                         email: effectiveSyncEmail,
                         firebaseUid: accountId,
                         mastiBaseUserId: persistedMastiBaseUserId || undefined,
-                        name: reconcileName,
-                        userName: reconcileHandle,
-                        username: reconcileHandle.replace(/^@+/, ''),
-                        userId: reconcileHandle,
+                        name: effectiveName,
+                        userName: effectiveHandle,
+                        username: effectiveHandle.replace(/^@+/, ''),
+                        userId: effectiveHandle,
                       },
                     ).catch(() => null)
                   : Promise.resolve(null);
@@ -9671,7 +9851,7 @@ useEffect(() => {
                   mastiBaseUserId: persistedMastiBaseUserId || undefined,
                   email: effectiveSyncEmail,
                   firebaseUid: accountId,
-                  userId: hasRealHandle ? reconcileHandle : undefined,
+                  userId: effectiveHasRealHandle ? effectiveHandle : undefined,
                 }).catch(() => null),
               ]);
 
@@ -9690,7 +9870,11 @@ useEffect(() => {
                 setProfileImageSyncPending(false);
                 try {
                   localStorage.setItem('@masti_saved_profile_dp', cloudDp);
+                  localStorage.setItem('@masti_last_dp_uid', accountId);
                   localStorage.setItem(`@masti_profile_dp_${accountId}`, cloudDp);
+                  if (isMasterAdmin) {
+                    saveMasterAdminPermanentProfile({ profileImage: cloudDp });
+                  }
                 } catch {}
                 void saveProfileCoreRecord(accountId, {
                   email: effectiveSyncEmail,
@@ -9700,13 +9884,15 @@ useEffect(() => {
               }
 
               if (remoteProfile && !remoteProfile.lookupFailed) {
-                const resolvedRemoteId = String(
-                  remoteProfile.mastiBaseUserId || remoteProfile.id || '',
-                ).trim();
+                const resolvedRemoteId = isMasterAdmin
+                  ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+                  : String(remoteProfile.mastiBaseUserId || remoteProfile.id || '').trim();
                 if (resolvedRemoteId) {
                   setMastiBaseUserId(resolvedRemoteId);
                 }
-                const remoteVerified = parseMastiBaseVerifiedFlag(remoteProfile.isVerified);
+                const remoteVerified = isMasterAdmin
+                  ? true
+                  : parseMastiBaseVerifiedFlag(remoteProfile.isVerified);
                 ownVerificationFetchedRef.current = true;
                 setIsVerified(remoteVerified);
                 const bootVerifiedKeys = Array.from(
@@ -9716,10 +9902,11 @@ useEffect(() => {
                       effectiveSyncEmail,
                       persistedMastiBaseUserId,
                       resolvedRemoteId,
-                      reconcileHandle,
+                      effectiveHandle,
                       remoteProfile.username,
                       remoteProfile.userId,
                       remoteProfile.email,
+                      ...(isMasterAdmin ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
                     ]
                       .map(normalizedIdentity)
                       .filter(Boolean),
@@ -9741,36 +9928,52 @@ useEffect(() => {
                 const remoteAvatar = normalizeMastiAvatarUrl(
                   remoteProfile.avatarUrl || remoteProfile.profileImage || '',
                 );
-                if (!candidateHydratedDp && !remoteDpUrl && remoteAvatar) {
-                  remoteDpUrl = remoteAvatar;
-                  setProfileImage(remoteAvatar);
+                if (!candidateHydratedDp && !remoteDpUrl && (remoteAvatar || isMasterAdmin)) {
+                  remoteDpUrl = remoteAvatar || masterAdminBackup?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP;
+                  setProfileImage(remoteDpUrl);
                   try {
-                    localStorage.setItem('@masti_saved_profile_dp', remoteAvatar);
-                    localStorage.setItem(`@masti_profile_dp_${accountId}`, remoteAvatar);
+                    localStorage.setItem('@masti_saved_profile_dp', remoteDpUrl);
+                    localStorage.setItem('@masti_last_dp_uid', accountId);
+                    localStorage.setItem(`@masti_profile_dp_${accountId}`, remoteDpUrl);
                   } catch {}
                 }
-                const remoteHandle = formatProfileHandle(
-                  remoteProfile.userId || remoteProfile.username || '',
-                );
-                if (
-                  !hasRealHandle &&
-                  remoteHandle &&
-                  !isPlaceholderProfileHandle(remoteHandle)
-                ) {
-                  setUserId(remoteHandle);
-                  editProfileOriginalUserIdRef.current = remoteHandle;
+                if (!isMasterAdmin) {
+                  const remoteHandle = formatProfileHandle(
+                    remoteProfile.userId || remoteProfile.username || '',
+                  );
+                  if (
+                    !effectiveHasRealHandle &&
+                    remoteHandle &&
+                    !isPlaceholderProfileHandle(remoteHandle)
+                  ) {
+                    effectiveHandle = remoteHandle;
+                    effectiveHasRealHandle = true;
+                    setUserId(remoteHandle);
+                    editProfileOriginalUserIdRef.current = remoteHandle;
+                  }
+                  const remoteCleanName = cleanDisplayName(remoteProfile.name, '');
+                  if ((!effectiveName || effectiveName === 'New User' || effectiveName === 'Masti Creator') && remoteCleanName) {
+                    effectiveName = remoteCleanName;
+                    setName(remoteCleanName);
+                  }
                 }
-                const remoteCleanName = cleanDisplayName(remoteProfile.name, '');
-                if ((!reconcileName || reconcileName === 'New User' || reconcileName === 'Masti Creator') && remoteCleanName) {
-                  setName(remoteCleanName);
-                }
-                if (!reconcileBio && remoteProfile.bio) {
-                  setBio(String(remoteProfile.bio));
+                if (!effectiveBio && remoteProfile.bio) {
+                  effectiveBio = String(remoteProfile.bio).trim();
+                  setBio(effectiveBio);
                 }
                 const rLinks = remoteProfile.socialLinks || {};
-                if (!reconcileSocial.instagram && rLinks.instagram) setInstagram(String(rLinks.instagram));
-                if (!reconcileSocial.youtube && rLinks.youtube) setYoutube(String(rLinks.youtube));
-                if (!reconcileSocial.facebook && rLinks.facebook) setFacebook(String(rLinks.facebook));
+                if (!effectiveSocial.instagram && rLinks.instagram) {
+                  effectiveSocial.instagram = String(rLinks.instagram).trim();
+                  setInstagram(effectiveSocial.instagram);
+                }
+                if (!effectiveSocial.youtube && rLinks.youtube) {
+                  effectiveSocial.youtube = String(rLinks.youtube).trim();
+                  setYoutube(effectiveSocial.youtube);
+                }
+                if (!effectiveSocial.facebook && rLinks.facebook) {
+                  effectiveSocial.facebook = String(rLinks.facebook).trim();
+                  setFacebook(effectiveSocial.facebook);
+                }
 
                 const remoteFollowersCount = mastiBaseCount(remoteProfile.followersCount);
                 if (
@@ -9794,30 +9997,59 @@ useEffect(() => {
                 }
               }
 
+              if (isMasterAdmin) {
+                effectiveName = MASTER_CREATOR_ADMIN_DISPLAY_NAME;
+                effectiveHandle = MASTER_CREATOR_ADMIN_HANDLE;
+                effectiveHasRealHandle = true;
+                if (!remoteDpUrl) {
+                  remoteDpUrl = masterAdminBackup?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP;
+                }
+                saveMasterAdminPermanentProfile({
+                  bio: effectiveBio || masterAdminBackup?.bio || MASTER_CREATOR_ADMIN_BIO,
+                  profileImage: remoteDpUrl,
+                  youtube: effectiveSocial.youtube,
+                  instagram: effectiveSocial.instagram,
+                  facebook: effectiveSocial.facebook,
+                });
+                void saveProfileCoreRecord(accountId, {
+                  email: MASTER_CREATOR_ADMIN_EMAIL,
+                  name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+                  userId: MASTER_CREATOR_ADMIN_HANDLE,
+                  username: MASTER_CREATOR_ADMIN_HANDLE,
+                  mastiBaseUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+                  isVerified: true,
+                  bio: effectiveBio || MASTER_CREATOR_ADMIN_BIO,
+                  profileImage: remoteDpUrl,
+                  youtube: effectiveSocial.youtube,
+                  instagram: effectiveSocial.instagram,
+                  facebook: effectiveSocial.facebook,
+                }).catch(() => {});
+              }
+
               const syncedOnBoot =
-                hasRealHandle || candidateHydratedDp || remoteDpUrl
+                effectiveHasRealHandle || candidateHydratedDp || remoteDpUrl
                   ? await syncMastiBaseUser({
                       email: effectiveSyncEmail,
                       firebaseUid: accountId,
                       mastiBaseUserId:
-                        remoteProfile?.mastiBaseUserId || persistedMastiBaseUserId || undefined,
-                      name: reconcileName,
-                      userName: reconcileHandle,
-                      username: reconcileHandle.replace(/^@+/, ''),
-                      userId: reconcileHandle,
+                        (isMasterAdmin ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : remoteProfile?.mastiBaseUserId || persistedMastiBaseUserId) || undefined,
+                      name: effectiveName,
+                      userName: effectiveHandle,
+                      username: effectiveHandle.replace(/^@+/, ''),
+                      userId: effectiveHandle,
                       avatarUrl: remoteDpUrl || undefined,
-                      bio: reconcileBio,
-                      socialLinks: reconcileSocial,
+                      bio: effectiveBio,
+                      socialLinks: effectiveSocial,
                     })
                   : remoteProfile;
               if (
-                syncedOnBoot?.mastiBaseUserId &&
+                (isMasterAdmin || syncedOnBoot?.mastiBaseUserId) &&
                 appAuth.currentUser?.uid === accountId
               ) {
-                setMastiBaseUserId(syncedOnBoot.mastiBaseUserId);
+                setMastiBaseUserId(isMasterAdmin ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : syncedOnBoot.mastiBaseUserId);
               }
               if (
-                parseMastiBaseVerifiedFlag(syncedOnBoot?.isVerified) &&
+                (isMasterAdmin || parseMastiBaseVerifiedFlag(syncedOnBoot?.isVerified)) &&
                 appAuth.currentUser?.uid === accountId
               ) {
                 ownVerificationFetchedRef.current = true;
@@ -9829,9 +10061,18 @@ useEffect(() => {
                   video.accountId === accountId ||
                   video.accountId === effectiveSyncEmail ||
                   (syncedOnBoot?.mastiBaseUserId && String(video.backendUserId) === String(syncedOnBoot.mastiBaseUserId)) ||
-                  normalizedIdentity(video.userId) === normalizedIdentity(reconcileHandle) ||
-                  normalizedIdentity(video.user) === normalizedIdentity(reconcileHandle)
-                    ? { ...video, profileImage: remoteDpUrl, avatarUrl: remoteDpUrl, user: reconcileHandle, userId: reconcileHandle }
+                  normalizedIdentity(video.userId) === normalizedIdentity(effectiveHandle) ||
+                  normalizedIdentity(video.user) === normalizedIdentity(effectiveHandle) ||
+                  (isMasterAdmin && isMasterCreatorAdminRecord(video))
+                    ? {
+                        ...video,
+                        profileImage: remoteDpUrl,
+                        avatarUrl: remoteDpUrl,
+                        name: effectiveName,
+                        user: effectiveHandle,
+                        userId: effectiveHandle,
+                        ...(isMasterAdmin ? { isVerified: true, backendUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID } : {}),
+                      }
                     : video
                 )));
               }
@@ -10154,8 +10395,15 @@ useEffect(() => {
       if (!remoteProfile) continue;
       if (isCancelled?.()) return;
 
-      const remoteSocialLinks = remoteProfile.socialLinks ?? {};
-      const remoteAvatar = normalizeMastiAvatarUrl(
+      const isMasterAdminProfile =
+        isMasterCreatorAdminRecord(remoteProfile) ||
+        selectedProfileLookupCandidates.some((c) => isMasterCreatorAdminIdentity(c));
+      const adminPerm = isMasterAdminProfile ? readMasterAdminPermanentProfile() : null;
+      const remoteSocialLinks = {
+        ...(adminPerm?.socialLinks ?? {}),
+        ...(remoteProfile.socialLinks ?? {}),
+      };
+      const rawRemoteAvatar = normalizeMastiAvatarUrl(
         remoteProfile.avatarUrl ??
           remoteProfile.profileImage ??
           remoteProfile.profilePic ??
@@ -10165,12 +10413,15 @@ useEffect(() => {
           remoteProfile.profile?.avatarUrl ??
           remoteProfile.profile?.profileImage,
       );
-      const remoteName = String(
-        remoteProfile.name ?? remoteProfile.displayName ?? '',
-      ).trim();
-      const remoteHandle = String(
-        remoteProfile.username ?? remoteProfile.userName ?? '',
-      ).trim();
+      const remoteAvatar = isMasterAdminProfile
+        ? (rawRemoteAvatar || adminPerm?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP)
+        : rawRemoteAvatar;
+      const remoteName = isMasterAdminProfile
+        ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+        : String(remoteProfile.name ?? remoteProfile.displayName ?? '').trim();
+      const remoteHandle = isMasterAdminProfile
+        ? MASTER_CREATOR_ADMIN_HANDLE
+        : String(remoteProfile.username ?? remoteProfile.userName ?? '').trim();
       const nextAvatarCache = remoteAvatar
         ? await rememberPublicProfileAvatar(remoteAvatar, [
             ...selectedProfileLookupCandidates,
@@ -10181,16 +10432,22 @@ useEffect(() => {
             remoteProfile.firebaseUid,
             remoteProfile.authUid,
             remoteProfile.uid,
+            ...(isMasterAdminProfile ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
           ])
         : null;
       if (isCancelled?.()) return;
       if (nextAvatarCache) setPublicProfileAvatarCache(nextAvatarCache);
 
-      const remoteVerified = parseMastiBaseVerifiedFlag(remoteProfile.isVerified);
+      const remoteVerified = isMasterAdminProfile
+        ? true
+        : parseMastiBaseVerifiedFlag(remoteProfile.isVerified);
       const verifiedKeys = Array.from(
         new Set([
           ...Array.from(targetIdentities),
           ...getVideoOwnerIdentities(remoteProfile),
+          ...(isMasterAdminProfile
+            ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES.map(normalizedIdentity).filter(Boolean)
+            : []),
         ]),
       );
       if (verifiedKeys.length > 0) {
@@ -10228,24 +10485,31 @@ useEffect(() => {
           ...remoteSocialLinks,
         };
         const bio = String(
-          remoteProfile.bio ?? current.bio ?? currentProfile.bio ?? '',
+          remoteProfile.bio ??
+            current.bio ??
+            currentProfile.bio ??
+            (isMasterAdminProfile ? adminPerm?.bio || MASTER_CREATOR_ADMIN_BIO : ''),
         ).trim();
         const name = remoteName || current.name || currentProfile.name || '';
 
         const nextUser = remoteHandle || current.user || current.userId || current.username;
         const nextUserId = remoteHandle || current.userId || current.user || current.username;
         const nextUsername = remoteHandle || current.username || current.userId || current.user;
-        const nextEmail = remoteProfile.email || current.email || currentProfile.email;
-        const nextBackendUserId =
-          remoteProfile.mastiBaseUserId ||
-          remoteProfile.id ||
-          current.backendUserId ||
-          current.mastiBaseUserId;
-        const nextMastiBaseUserId =
-          remoteProfile.mastiBaseUserId ||
-          remoteProfile.id ||
-          current.mastiBaseUserId ||
-          current.backendUserId;
+        const nextEmail = isMasterAdminProfile
+          ? MASTER_CREATOR_ADMIN_EMAIL
+          : remoteProfile.email || current.email || currentProfile.email;
+        const nextBackendUserId = isMasterAdminProfile
+          ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+          : remoteProfile.mastiBaseUserId ||
+            remoteProfile.id ||
+            current.backendUserId ||
+            current.mastiBaseUserId;
+        const nextMastiBaseUserId = isMasterAdminProfile
+          ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+          : remoteProfile.mastiBaseUserId ||
+            remoteProfile.id ||
+            current.mastiBaseUserId ||
+            current.backendUserId;
         const nextFollowers =
           remoteProfile.followersCount ??
           current.followers ??
@@ -11227,30 +11491,87 @@ useEffect(() => {
     const uid = hydratedProfileUidRef.current;
     const accountId = appAuth.currentUser?.uid;
     if (!isLoggedIn || !uid || uid !== accountId || editProfile || isSavingProfile) return;
+    const currentEmail = appAuth.currentUser?.email?.trim().toLowerCase() || '';
+    const isMasterAdmin = isMasterCreatorAdminIdentity(uid, currentEmail, mastiBaseUserId, userId);
     const savedDp = (profileImage && !/dicebear|bottts|robohash/i.test(profileImage))
       ? profileImage
       : (() => {
           try {
-            const s = localStorage.getItem('@masti_saved_profile_dp');
-            return (s && !/dicebear|bottts|robohash/i.test(s)) ? s : '';
-          } catch { return ''; }
+            const perAcc = localStorage.getItem(`@masti_profile_dp_${uid}`) || '';
+            if (perAcc && !/dicebear|bottts|robohash/i.test(perAcc)) return perAcc;
+            const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+            if (!lastDpUid || lastDpUid === uid) {
+              const s = localStorage.getItem('@masti_saved_profile_dp');
+              if (s && !/dicebear|bottts|robohash/i.test(s)) return s;
+            }
+            return isMasterAdmin
+              ? (readMasterAdminPermanentProfile().profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP)
+              : '';
+          } catch {
+            return isMasterAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '';
+          }
         })();
     if (savedDp) {
       try {
         localStorage.setItem('@masti_saved_profile_dp', savedDp);
+        localStorage.setItem('@masti_last_dp_uid', uid);
+        localStorage.setItem(`@masti_profile_dp_${uid}`, savedDp);
       } catch {}
     }
+    const effectiveName = isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : name;
+    const effectiveUserId = isMasterAdmin ? MASTER_CREATOR_ADMIN_HANDLE : userId;
+    const effectiveMastiBaseUserId = isMasterAdmin ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : mastiBaseUserId;
+    const effectiveVerified = isMasterAdmin ? true : isVerified;
+    const effectiveBio = isMasterAdmin
+      ? (bio || readMasterAdminPermanentProfile().bio || MASTER_CREATOR_ADMIN_BIO)
+      : bio;
+    const effectiveEmail = isMasterAdmin
+      ? MASTER_CREATOR_ADMIN_EMAIL
+      : (currentEmail || undefined);
+    const ownVideos = videos.filter((v: any) =>
+      v?.user === effectiveUserId ||
+      v?.userId === effectiveUserId ||
+      v?.accountId === uid ||
+      v?.backendUserId === effectiveMastiBaseUserId ||
+      (isMasterAdmin && isMasterCreatorAdminRecord(v)),
+    );
+    if (isMasterAdmin) {
+      saveMasterAdminPermanentProfile({
+        bio: effectiveBio,
+        profileImage: savedDp || MASTER_CREATOR_ADMIN_DEFAULT_DP,
+        youtube,
+        instagram,
+        facebook,
+        previousHandles: Array.from(
+          new Set([MASTER_CREATOR_ADMIN_HANDLE, '@rajkalikumar8789', ...previousHandles]),
+        ),
+      });
+    }
+    void saveProfileCoreRecord(uid, {
+      email: effectiveEmail || '',
+      name: effectiveName,
+      username: effectiveUserId,
+      userId: effectiveUserId,
+      mastiBaseUserId: effectiveMastiBaseUserId || '',
+      isVerified: effectiveVerified,
+      bio: effectiveBio,
+      profileImage: savedDp,
+      profileImageSyncPending,
+      youtube,
+      instagram,
+      facebook,
+    }).catch(() => {});
     const snapshot = {
       accountId: uid,
-      email: appAuth.currentUser?.email?.trim().toLowerCase() || undefined,
-      username: userId,
-      name,
-      userId,
+      email: effectiveEmail,
+      username: effectiveUserId,
+      name: effectiveName,
+      userId: effectiveUserId,
       previousHandles,
       profileImageSyncPending,
-      mastiBaseUserId,
-      isVerified,
-      bio,
+      mastiBaseUserId: effectiveMastiBaseUserId,
+      isVerified: effectiveVerified,
+      bio: effectiveBio,
       profileImage: savedDp,
       profileImageUploadUri,
       profileImageBeforeUpload: profileImageUploadUri
@@ -11259,30 +11580,7 @@ useEffect(() => {
       youtube,
       instagram,
       facebook,
-      posts: videos.filter((v: any) =>
-        v?.user === userId ||
-        v?.userId === userId ||
-        v?.accountId === uid ||
-        v?.backendUserId === mastiBaseUserId,
-      ),
-      reels: videos.filter((v: any) =>
-        v?.user === userId ||
-        v?.userId === userId ||
-        v?.accountId === uid ||
-        v?.backendUserId === mastiBaseUserId,
-      ),
-      videos: videos.filter((v: any) =>
-        v?.user === userId ||
-        v?.userId === userId ||
-        v?.accountId === uid ||
-        v?.backendUserId === mastiBaseUserId,
-      ),
-      uploadedContent: videos.filter((v: any) =>
-        v?.user === userId ||
-        v?.userId === userId ||
-        v?.accountId === uid ||
-        v?.backendUserId === mastiBaseUserId,
-      ),
+      videos: ownVideos,
       likedVideos,
       likes: likedVideos,
       savedVideos,
@@ -12312,12 +12610,14 @@ useEffect(() => {
       }
     };
 
+    refreshFriendActivityRef.current = refreshFriendActivity;
     void refreshFriendActivity();
     const timer = setInterval(() => {
       void refreshFriendActivity();
     }, 5000);
     return () => {
       disposed = true;
+      refreshFriendActivityRef.current = async () => {};
       clearInterval(timer);
     };
   }, [friendUsers, showFriends]);
@@ -12849,13 +13149,23 @@ useEffect(() => {
       const effectiveEmail =
         (appAuth.currentUser?.email || storedAuthUser?.email || '').trim().toLowerCase() ||
         `${accountId}@masti.in`;
+      const isMasterAdmin = isMasterCreatorAdminIdentity(
+        accountId,
+        effectiveEmail,
+        mastiBaseUserId,
+        userId,
+      );
       const uri = await persistProfileImageLocally(
         rawUri,
         accountId,
       );
       try {
         localStorage.setItem('@masti_saved_profile_dp', uri);
+        localStorage.setItem('@masti_last_dp_uid', accountId);
         localStorage.setItem(`@masti_profile_dp_${accountId}`, uri);
+        if (isMasterAdmin) {
+          saveMasterAdminPermanentProfile({ profileImage: uri });
+        }
       } catch {}
       const previousImage = profileImageUploadUri
         ? profileImageBeforeUploadRef.current || ''
@@ -12868,26 +13178,35 @@ useEffect(() => {
       setProfileImageUploadUri(uri);
       setProfileImageSyncPending(true);
       try {
-        await saveProfileCoreRecord(accountId, { email: effectiveEmail, profileImage: uri });
+        await saveProfileCoreRecord(accountId, {
+          email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : effectiveEmail,
+          profileImage: uri,
+        });
       } catch {}
 
       // Immediate background upload to MastiBase media storage
-      const safeHandle = isPlaceholderProfileHandle(userId)
-        ? '@newuser'
-        : formatProfileHandle(userId);
+      const safeHandle = isMasterAdmin
+        ? MASTER_CREATOR_ADMIN_HANDLE
+        : isPlaceholderProfileHandle(userId)
+          ? '@newuser'
+          : formatProfileHandle(userId);
       const uploadIdentity = {
         userName: safeHandle,
         username: safeHandle.replace(/^@+/, ''),
         userId: safeHandle,
         accountId,
         firebaseUid: accountId,
-        mastiBaseUserId: mastiBaseUserId || undefined,
-        name: cleanDisplayName(name),
-        email: effectiveEmail,
+        mastiBaseUserId: (isMasterAdmin ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : mastiBaseUserId) || undefined,
+        name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : cleanDisplayName(name),
+        email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : effectiveEmail,
       };
       void (async () => {
         try {
-          const uploaded = await uploadProfileImageToMastiBash(uri, effectiveEmail, uploadIdentity);
+          const uploaded = await uploadProfileImageToMastiBash(
+            uri,
+            isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : effectiveEmail,
+            uploadIdentity,
+          );
           const cloudUrl = uploaded?.secure_url || uploaded?.url || uploaded?.avatarUrl;
           if (
             uploaded?.uploadedToCloud !== false &&
@@ -12897,21 +13216,25 @@ useEffect(() => {
           ) {
             try {
               localStorage.setItem('@masti_saved_profile_dp', cloudUrl);
+              localStorage.setItem('@masti_last_dp_uid', accountId);
               localStorage.setItem(`@masti_profile_dp_${accountId}`, cloudUrl);
+              if (isMasterAdmin) {
+                saveMasterAdminPermanentProfile({ profileImage: cloudUrl });
+              }
             } catch {}
             setProfileImage(cloudUrl);
             setProfileImageUploadUri(null);
             profileImageBeforeUploadRef.current = cloudUrl;
             await saveProfileCoreRecord(accountId, {
-              email: effectiveEmail,
+              email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : effectiveEmail,
               profileImage: cloudUrl,
               profileImageSyncPending: false,
             });
             const syncedAvatar = await syncMastiBaseUser({
-              email: effectiveEmail,
+              email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : effectiveEmail,
               firebaseUid: accountId,
-              mastiBaseUserId: mastiBaseUserId || undefined,
-              name: cleanDisplayName(name),
+              mastiBaseUserId: (isMasterAdmin ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : mastiBaseUserId) || undefined,
+              name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : cleanDisplayName(name),
               userName: safeHandle,
               username: safeHandle.replace(/^@+/, ''),
               userId: safeHandle,
@@ -12925,7 +13248,9 @@ useEffect(() => {
                 whatsapp: '',
               },
             });
-            if (syncedAvatar?.mastiBaseUserId) {
+            if (isMasterAdmin) {
+              setMastiBaseUserId(MASTER_CREATOR_ADMIN_MASTIBASE_ID);
+            } else if (syncedAvatar?.mastiBaseUserId) {
               setMastiBaseUserId(syncedAvatar.mastiBaseUserId);
             }
             setProfileImageSyncPending(false);
@@ -12934,7 +13259,8 @@ useEffect(() => {
               video.accountId === effectiveEmail ||
               (mastiBaseUserId && String(video.backendUserId) === String(mastiBaseUserId)) ||
               normalizedIdentity(video.userId) === normalizedIdentity(safeHandle) ||
-              normalizedIdentity(video.user) === normalizedIdentity(safeHandle)
+              normalizedIdentity(video.user) === normalizedIdentity(safeHandle) ||
+              (isMasterAdmin && isMasterCreatorAdminRecord(video))
                 ? { ...video, profileImage: cloudUrl, avatarUrl: cloudUrl }
                 : video
             )));
@@ -13190,13 +13516,25 @@ useEffect(() => {
       const originalHandleBeforeEdit =
         editProfileOriginalUserIdRef.current ||
         formatProfileHandle(userId);
-      const savedName = cleanDisplayName(name);
-      const savedHandle = isPlaceholderProfileHandle(userId)
-        ? '@newuser'
-        : formatProfileHandle(userId);
+      const isMasterAdmin = isMasterCreatorAdminIdentity(
+        accountId,
+        email,
+        mastiBaseUserId,
+        originalHandleBeforeEdit,
+        userId,
+      );
+      const savedName = isMasterAdmin
+        ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+        : cleanDisplayName(name);
+      const savedHandle = isMasterAdmin
+        ? MASTER_CREATOR_ADMIN_HANDLE
+        : isPlaceholderProfileHandle(userId)
+          ? '@newuser'
+          : formatProfileHandle(userId);
       const usernameNeedsClaim =
-        isPlaceholderProfileHandle(userId) ||
-        normalizedIdentity(savedHandle) !== normalizedIdentity(originalHandleBeforeEdit);
+        !isMasterAdmin &&
+        (isPlaceholderProfileHandle(userId) ||
+          normalizedIdentity(savedHandle) !== normalizedIdentity(originalHandleBeforeEdit));
       if (usernameNeedsClaim && !isPlaceholderProfileHandle(savedHandle)) {
         try {
           const existingProfile = await lookupMastiBaseUser(savedHandle);
@@ -13404,7 +13742,11 @@ useEffect(() => {
             profileImageBeforeUploadRef.current = avatarUrl;
             try {
               localStorage.setItem('@masti_saved_profile_dp', avatarUrl);
+              localStorage.setItem('@masti_last_dp_uid', accountId);
               localStorage.setItem(`@masti_profile_dp_${accountId}`, avatarUrl);
+              if (isMasterAdmin) {
+                saveMasterAdminPermanentProfile({ profileImage: avatarUrl });
+              }
             } catch {}
           } else {
             avatarUrl = pendingLocalAvatar;
@@ -13512,14 +13854,15 @@ useEffect(() => {
         console.warn('[Profile] MastiBase read-back failed after save:', error);
       }
 
-      const syncedName = savedName;
-      const syncedHandle = savedHandle;
-      const syncedBio = bio.trim();
+      const syncedName = isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : savedName;
+      const syncedHandle = isMasterAdmin ? MASTER_CREATOR_ADMIN_HANDLE : savedHandle;
+      const syncedBio = bio.trim() || (isMasterAdmin ? MASTER_CREATOR_ADMIN_BIO : '');
       const syncedInstagram = instagram.trim();
       const syncedYoutube = youtube.trim();
       const syncedFacebook = facebook.trim();
-      const syncedMastiBaseUserId =
-        synced.mastiBaseUserId || synced.id || mastiBaseUserId;
+      const syncedMastiBaseUserId = isMasterAdmin
+        ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+        : synced.mastiBaseUserId || synced.id || mastiBaseUserId;
       const returnedAvatarUrl = normalizeMastiAvatarUrl(
         readBackAvatarUrl ||
           synced.avatarUrl ||
@@ -13534,10 +13877,13 @@ useEffect(() => {
         appAvatar = returnedAvatarUrl;
       } else if (localSnapshot.profileImage && !isRobot(localSnapshot.profileImage)) {
         appAvatar = localSnapshot.profileImage;
+      } else if (isMasterAdmin) {
+        appAvatar = readMasterAdminPermanentProfile().profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP;
       }
       if (appAvatar && !isRobot(appAvatar)) {
         try {
           localStorage.setItem('@masti_saved_profile_dp', appAvatar);
+          localStorage.setItem('@masti_last_dp_uid', accountId);
           localStorage.setItem(`@masti_profile_dp_${accountId}`, appAvatar);
         } catch {}
       }
@@ -13574,6 +13920,7 @@ useEffect(() => {
           synced.mastiBaseUserId,
           writeSynced.id,
           writeSynced.mastiBaseUserId,
+          ...(isMasterAdmin ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
         ],
       );
       if (nextPublicAvatarCache) {
@@ -13587,17 +13934,31 @@ useEffect(() => {
       setInstagram(syncedInstagram);
       setYoutube(syncedYoutube);
       setFacebook(syncedFacebook);
-      const resolvedVerified = profileReadBackSucceeded
-        ? (readBackVerified || parseMastiBaseVerifiedFlag(writeSynced?.isVerified))
-        : (parseMastiBaseVerifiedFlag(writeSynced?.isVerified) || isVerified === true);
-      if (profileReadBackSucceeded) {
+      const resolvedVerified = isMasterAdmin
+        ? true
+        : profileReadBackSucceeded
+          ? (readBackVerified || parseMastiBaseVerifiedFlag(writeSynced?.isVerified))
+          : (parseMastiBaseVerifiedFlag(writeSynced?.isVerified) || isVerified === true);
+      if (isMasterAdmin || profileReadBackSucceeded) {
         ownVerificationFetchedRef.current = true;
       }
       setMastiBaseUserId(syncedMastiBaseUserId);
       setIsVerified(resolvedVerified);
+      if (isMasterAdmin) {
+        saveMasterAdminPermanentProfile({
+          bio: syncedBio,
+          profileImage: appAvatar || MASTER_CREATOR_ADMIN_DEFAULT_DP,
+          youtube: syncedYoutube,
+          instagram: syncedInstagram,
+          facebook: syncedFacebook,
+          previousHandles: Array.from(
+            new Set([MASTER_CREATOR_ADMIN_HANDLE, '@rajkalikumar8789', ...nextPreviousHandles]),
+          ),
+        });
+      }
       try {
         await saveProfileCoreRecord(accountId, {
-          email,
+          email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : email,
           name: syncedName,
           username: syncedHandle,
           userId: syncedHandle,
@@ -13614,15 +13975,20 @@ useEffect(() => {
         console.warn('[Profile] Final compact profile backup could not be saved:', error);
       }
       try {
+        const compactSnapshot = { ...localSnapshot };
+        delete compactSnapshot.posts;
+        delete compactSnapshot.reels;
+        delete compactSnapshot.uploadedContent;
         const finalCachedProfile = {
-          ...localSnapshot,
+          ...compactSnapshot,
           ...preservedAccountSocialFields,
           accountId,
-          email,
+          email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : email,
           name: syncedName,
           username: syncedHandle,
           userId: syncedHandle,
           mastiBaseUserId: syncedMastiBaseUserId || '',
+          isVerified: resolvedVerified,
           bio: syncedBio,
           profileImage: appAvatar,
           profileImageSyncPending: nextProfileImageSyncPending,
@@ -14947,10 +15313,14 @@ useEffect(() => {
   const friendsPTR = usePullToRefresh(useCallback(async () => {
     await Promise.allSettled([
       queryClient.invalidateQueries({ queryKey: ['listChatConversations'] }),
+      chatConversationsRefetchRef.current
+        ? chatConversationsRefetchRef.current()
+        : Promise.resolve(),
+      refreshFriendActivityRef.current(),
       refreshOwnFollowsRef.current(),
       refetchBackendVideos(),
       refreshOwnMastiBaseStatus(),
-      new Promise(r => setTimeout(r, 550)),
+      new Promise(r => setTimeout(r, 750)),
     ]);
   }, [queryClient, refetchBackendVideos, refreshOwnMastiBaseStatus]));
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -14960,8 +15330,12 @@ useEffect(() => {
       chatConversationsRefetchRef.current
         ? chatConversationsRefetchRef.current()
         : Promise.resolve(),
+      queryClient.invalidateQueries({ queryKey: ['listChatConversations'] }),
+      refreshOwnFollowsRef.current(),
+      refreshOwnMastiBaseStatus(),
+      new Promise(r => setTimeout(r, 750)),
     ]);
-  }, []));
+  }, [queryClient, refreshOwnMastiBaseStatus]));
   const startCall = useCallback(async (kind: 'audio' | 'video') => {
     if (isChatBlocked || isChatBlockedByOther) {
       Alert.alert('Call unavailable', 'Is user ke saath call available nahi hai.');
@@ -15281,7 +15655,7 @@ useEffect(() => {
       loadFeedAdsConfig(),
       refreshSelectedPublicProfileRef.current(),
       refreshSelectedProfileFollowsRef.current(),
-      new Promise(r => setTimeout(r, 650)),
+      new Promise(r => setTimeout(r, 800)),
     ]);
   }, [refetchBackendVideos, refreshOwnMastiBaseStatus, loadFeedAdsConfig]));
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -15289,10 +15663,12 @@ useEffect(() => {
     await Promise.allSettled([
       refetchBackendVideos(),
       refreshOwnFollowsRef.current(),
+      refreshOwnMastiBaseStatus(),
       runSearchRef.current(),
-      new Promise(r => setTimeout(r, 550)),
+      queryClient.invalidateQueries({ queryKey: ['listChatConversations'] }),
+      new Promise(r => setTimeout(r, 750)),
     ]);
-  }, [refetchBackendVideos]));
+  }, [queryClient, refetchBackendVideos, refreshOwnMastiBaseStatus]));
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const commentsPTR = usePullToRefresh(useCallback(async () => { await new Promise(r => setTimeout(r, 600)); }, []));
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -23703,8 +24079,25 @@ setShowCamera(true);
   const searchUsers = useMemo(() => {
     // The feed is incomplete, so merge its authors with the full profile index.
     const map = new Map<string, any>();
-    const keyForUser = (value: unknown) =>
-      String(value ?? '').trim().replace(/^@+/, '').toLowerCase();
+    const keyForUser = (value: unknown) => {
+      const cleaned = String(value ?? '').trim().replace(/^@+/, '').toLowerCase();
+      if (!cleaned) return '';
+      return isMasterCreatorAdminIdentity(cleaned) ? MASTER_CREATOR_ADMIN_USERNAME : cleaned;
+    };
+    const normalizeAdminSearchEntry = (entry: any) => {
+      if (!isMasterCreatorAdminRecord(entry)) return entry;
+      const perm = readMasterAdminPermanentProfile();
+      return {
+        ...entry,
+        user: MASTER_CREATOR_ADMIN_HANDLE,
+        userId: MASTER_CREATOR_ADMIN_HANDLE,
+        name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+        profileImage: entry.profileImage || perm.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP,
+        isVerified: true,
+        backendUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+        email: MASTER_CREATOR_ADMIN_EMAIL,
+      };
+    };
 
     for (const v of videos) {
       const uid = v.userId || v.user;
@@ -23716,15 +24109,21 @@ setShowCamera(true);
         if (parseMastiBaseVerifiedFlag(v.isVerified ?? v.profile?.isVerified)) {
           entry.isVerified = true;
         }
+        map.set(key, normalizeAdminSearchEntry(entry));
       } else {
-        map.set(key, {
-          user: uid,
-          userId: uid,
-          name: v.name || v.userName || uid,
-          profileImage: v.profileImage || '',
-          videoCount: 1,
-          isVerified: parseMastiBaseVerifiedFlag(v.isVerified ?? v.profile?.isVerified),
-        });
+        map.set(
+          key,
+          normalizeAdminSearchEntry({
+            user: uid,
+            userId: uid,
+            name: v.name || v.userName || uid,
+            profileImage: v.profileImage || '',
+            videoCount: 1,
+            isVerified: parseMastiBaseVerifiedFlag(v.isVerified ?? v.profile?.isVerified),
+            backendUserId: v.backendUserId,
+            email: v.email || v.profile?.email,
+          }),
+        );
       }
     }
 
@@ -23733,19 +24132,22 @@ setShowCamera(true);
       const key = keyForUser(uid);
       if (!key) continue;
       const existing = map.get(key);
-      map.set(key, {
-        ...existing,
-        user: uid,
-        userId: uid,
-        name: user.name || existing?.name || uid,
-        profileImage: user.profileImage || existing?.profileImage || '',
-        videoCount: existing?.videoCount ?? 0,
-        isVerified:
-          typeof user.isVerified === 'boolean'
-            ? user.isVerified
-            : Boolean(existing?.isVerified),
-        ...(user.backendUserId ? { backendUserId: user.backendUserId } : {}),
-      });
+      map.set(
+        key,
+        normalizeAdminSearchEntry({
+          ...existing,
+          user: uid,
+          userId: uid,
+          name: user.name || existing?.name || uid,
+          profileImage: user.profileImage || existing?.profileImage || '',
+          videoCount: existing?.videoCount ?? 0,
+          isVerified:
+            typeof user.isVerified === 'boolean'
+              ? user.isVerified
+              : Boolean(existing?.isVerified),
+          ...(user.backendUserId ? { backendUserId: user.backendUserId } : {}),
+        }),
+      );
     }
 
     for (const user of liveDirectoryUsers) {
@@ -23753,20 +24155,23 @@ setShowCamera(true);
       const key = keyForUser(uid);
       if (!key) continue;
       const existing = map.get(key);
-      map.set(key, {
-        ...existing,
-        user: uid,
-        userId: uid,
-        name: user.name || existing?.name || uid,
-        profileImage: user.avatar || user.profileImage || existing?.profileImage || '',
-        videoCount: existing?.videoCount ?? 0,
-        isVerified:
-          typeof user.isVerified === 'boolean'
-            ? user.isVerified
-            : Boolean(existing?.isVerified),
-        ...(user.mastiBaseUserId ? { backendUserId: user.mastiBaseUserId } : {}),
-        ...(user.email ? { email: user.email } : {}),
-      });
+      map.set(
+        key,
+        normalizeAdminSearchEntry({
+          ...existing,
+          user: uid,
+          userId: uid,
+          name: user.name || existing?.name || uid,
+          profileImage: user.avatar || user.profileImage || existing?.profileImage || '',
+          videoCount: existing?.videoCount ?? 0,
+          isVerified:
+            typeof user.isVerified === 'boolean'
+              ? user.isVerified
+              : Boolean(existing?.isVerified),
+          ...(user.mastiBaseUserId ? { backendUserId: user.mastiBaseUserId } : {}),
+          ...(user.email ? { email: user.email } : {}),
+        }),
+      );
     }
 
     for (const user of remoteSearchUsers) {
@@ -23778,31 +24183,37 @@ setShowCamera(true);
         user.isVerified ?? user.profile?.isVerified,
       );
       if (existing) {
-        map.set(key, {
-          ...existing,
-          isVerified:
-            user.isVerified !== undefined || user.profile?.isVerified !== undefined
-              ? remoteVerified
-              : existing.isVerified,
+        map.set(
+          key,
+          normalizeAdminSearchEntry({
+            ...existing,
+            isVerified:
+              user.isVerified !== undefined || user.profile?.isVerified !== undefined
+                ? remoteVerified
+                : existing.isVerified,
+            ...(user.backendUserId ? { backendUserId: user.backendUserId } : {}),
+            ...(user.email ? { email: user.email } : {}),
+            ...(user.profile ? { profile: user.profile } : {}),
+          }),
+        );
+        continue;
+      }
+      map.set(
+        key,
+        normalizeAdminSearchEntry({
+          user: uid,
+          userId: uid,
+          name: user.name || uid,
+          profileImage: user.profileImage || '',
+          videoCount: 0,
+          isVerified: remoteVerified,
           ...(user.backendUserId ? { backendUserId: user.backendUserId } : {}),
           ...(user.email ? { email: user.email } : {}),
           ...(user.profile ? { profile: user.profile } : {}),
-        });
-        continue;
-      }
-      map.set(key, {
-        user: uid,
-        userId: uid,
-        name: user.name || uid,
-        profileImage: user.profileImage || '',
-        videoCount: 0,
-        isVerified: remoteVerified,
-        ...(user.backendUserId ? { backendUserId: user.backendUserId } : {}),
-        ...(user.email ? { email: user.email } : {}),
-        ...(user.profile ? { profile: user.profile } : {}),
-      } as any);
+        } as any),
+      );
     }
-    return Array.from(map.values());
+    return Array.from(map.values()).map(normalizeAdminSearchEntry);
   }, [directorySearchUsers, liveDirectoryUsers, remoteSearchUsers, videos]);
 
   const filteredSearchUsers = useMemo(() => {
@@ -24307,7 +24718,6 @@ setShowCamera(true);
 
           {/* Results */}
           <View style={{ flex: 1, position: 'relative' }} {...searchPTR.pullHandlers}>
-            <PullToRefreshIndicator phase={searchPTR.phase} progress={searchPTR.progress} top={18} />
             {searchTabLoading ? (
               <View style={{ flex: 1, backgroundColor: '#000', alignItems: 'center', justifyContent: 'center' }}>
                 <ActivityIndicator size="large" color="#fff" />
@@ -24321,16 +24731,8 @@ setShowCamera(true);
                 overScrollMode="always"
                 onScroll={searchPTR.onScroll}
                 scrollEventThrottle={16}
-                refreshControl={
-                  <RefreshControl
-                    refreshing={searchPTR.refreshing}
-                    onRefresh={searchPTR.onRefresh}
-                    tintColor="#ffffff"
-                    colors={['#ffffff']}
-                    progressBackgroundColor="#171717"
-                  />
-                }
               >
+                <InstagramRefreshHeader phase={searchPTR.phase} progress={searchPTR.progress} />
                 {searchLoading && rawQuery.length >= 2 ? (
                   <View style={{ alignItems: 'center', marginTop: 80 }}>
                     <ActivityIndicator size="large" color="#fff" />
@@ -25165,7 +25567,9 @@ setShowCamera(true);
                     clearTimeout(readyTimer);
                     delete feedVideoReadyTimersRef.current[item.id];
                   }
-                  safeMediaCall(videoRefs.current[videoRefKey], 'pauseAsync');
+                  if (!isActiveFeedVideo || isManuallyPaused || isFeedScreenHidden) {
+                    safeMediaCall(videoRefs.current[videoRefKey], 'pauseAsync');
+                  }
                   setFeedVideoStates((prev) => (
                     prev[item.id] === 'loading' || prev[item.id] === 'ready'
                       ? prev
@@ -25979,14 +26383,56 @@ setShowCamera(true);
             >
               <Text style={{ color: '#FE2C55', fontSize: 14, fontWeight: '700' }}>Change profile photo</Text>
             </TouchableOpacity>
-            <Text style={{ marginTop: 20 }}>Add Name</Text>
-            <TextInput value={name} onChangeText={setName} style={{ borderWidth: 1, borderColor: "#ddd", borderRadius: 10, padding: 12, marginTop: 5, color: '#111', backgroundColor: '#fdfdfd' }} />
-            <Text style={{ marginTop: 15 }}>User Name</Text>
-            <TextInput
-              value={String(userId).replace(/^@+/, "")}
-              onChangeText={(text) => setUserId(text.replace(/^@+/, ""))}
-              style={{ borderWidth: 1, borderColor: "#ddd", borderRadius: 10, padding: 12, marginTop: 5, color: '#111', backgroundColor: '#fdfdfd' }}
-            />
+            {(() => {
+              const isMasterAdminEditor = isMasterCreatorAdminIdentity(
+                appAuth.currentUser?.uid,
+                appAuth.currentUser?.email,
+                mastiBaseUserId,
+                userId,
+              );
+              return (
+                <>
+                  <Text style={{ marginTop: 20 }}>Add Name</Text>
+                  <TextInput
+                    value={isMasterAdminEditor ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : name}
+                    editable={!isMasterAdminEditor}
+                    onChangeText={(text) => {
+                      if (!isMasterAdminEditor) setName(text);
+                    }}
+                    style={{
+                      borderWidth: 1,
+                      borderColor: "#ddd",
+                      borderRadius: 10,
+                      padding: 12,
+                      marginTop: 5,
+                      color: isMasterAdminEditor ? '#555' : '#111',
+                      backgroundColor: isMasterAdminEditor ? '#f3f4f6' : '#fdfdfd',
+                    }}
+                  />
+                  <Text style={{ marginTop: 15 }}>User Name</Text>
+                  <TextInput
+                    value={
+                      isMasterAdminEditor
+                        ? MASTER_CREATOR_ADMIN_USERNAME
+                        : String(userId).replace(/^@+/, "")
+                    }
+                    editable={!isMasterAdminEditor}
+                    onChangeText={(text) => {
+                      if (!isMasterAdminEditor) setUserId(text.replace(/^@+/, ""));
+                    }}
+                    style={{
+                      borderWidth: 1,
+                      borderColor: "#ddd",
+                      borderRadius: 10,
+                      padding: 12,
+                      marginTop: 5,
+                      color: isMasterAdminEditor ? '#555' : '#111',
+                      backgroundColor: isMasterAdminEditor ? '#f3f4f6' : '#fdfdfd',
+                    }}
+                  />
+                </>
+              );
+            })()}
             <Text style={{ marginTop: 15 }}>Bio</Text>
             <TextInput value={bio} onChangeText={setBio} maxLength={150} multiline style={{ borderWidth:1, borderColor:"#ddd", borderRadius:10, padding:12, height:80, marginTop:5, fontSize:14, textAlignVertical:"top", color: '#111', backgroundColor: '#fdfdfd' }} />
             <Text style={{ color:"#777", fontSize:12, textAlign:"right", marginTop:2 }}>{bio.length}/150</Text>
@@ -26399,25 +26845,16 @@ setShowCamera(true);
           <Text style={{ color: '#fff', fontSize: 20, fontWeight: '700', marginLeft: 16 }}>Friends</Text>
         </View>
         <View style={{ flex: 1, position: 'relative' }} {...friendsPTR.pullHandlers}>
-          <PullToRefreshIndicator phase={friendsPTR.phase} progress={friendsPTR.progress} top={26} />
           <ScrollView
               style={[{ flex: 1, marginBottom: 90 }, friendsLoading && { opacity: 0 }]}
               overScrollMode="always"
               alwaysBounceVertical
               keyboardShouldPersistTaps="handled"
-              refreshControl={
-                <RefreshControl
-                  refreshing={friendsPTR.refreshing}
-                  onRefresh={friendsPTR.onRefresh}
-                  tintColor="#ffffff"
-                  colors={['#ffffff']}
-                  progressBackgroundColor="#171717"
-                />
-              }
               onScroll={friendsPTR.onScroll}
               scrollEventThrottle={16}
             >
-              <View style={{ opacity: friendsPTR.refreshing ? 0 : 1, paddingTop: 6 }}>
+              <InstagramRefreshHeader phase={friendsPTR.phase} progress={friendsPTR.progress} />
+              <View style={{ paddingTop: 6 }}>
                 {chatConversationsQuery.isLoading && visibleFriendsList.length === 0 ? (
                   <ActivityIndicator color="#FE2C55" style={{ marginVertical: 32 }} />
                 ) : visibleFriendsList.length === 0 ? (
@@ -28221,18 +28658,17 @@ setShowCamera(true);
           </Modal>
 
            <View style={{ flex: 1, position: 'relative' }} {...inboxPTR.pullHandlers}>
-            <PullToRefreshIndicator phase={inboxPTR.phase} progress={inboxPTR.progress} top={26} />
             <ScrollView
                style={[{ flex: 1 }, showInboxWhiteLoader && { opacity: 0 }]}
               contentContainerStyle={{ flexGrow: 1, paddingBottom: 120 }}
-              refreshControl={<RefreshControl refreshing={inboxPTR.refreshing} onRefresh={inboxPTR.onRefresh} tintColor="#ffffff" colors={['#ffffff']} progressBackgroundColor="#171717" />}
               onScroll={inboxPTR.onScroll}
               scrollEventThrottle={16}
               showsVerticalScrollIndicator={false}
-               alwaysBounceVertical
-               overScrollMode="always"
+              alwaysBounceVertical
+              overScrollMode="always"
             >
-              <View style={{ flex: 1, opacity: inboxPTR.refreshing ? 0 : 1 }}>
+              <InstagramRefreshHeader phase={inboxPTR.phase} progress={inboxPTR.progress} />
+              <View style={{ flex: 1 }}>
               <Text style={{ color: '#9a9a9f', fontSize: 17, fontWeight: '600', paddingHorizontal: 20, paddingTop: 18 }}>
                 {inboxFilter === 'All' ? 'All activity' : inboxFilter === 'Like' ? 'Likes' : inboxFilter === 'Comments' ? 'Comments' : inboxFilter === 'Share' ? 'Shares' : inboxFilter === 'Save' ? 'Saves' : 'Follows'}
               </Text>
@@ -28801,7 +29237,7 @@ setShowCamera(true);
 
   if (isProfile) {
     const profileTabsData = [
-      { key: 'posts', icon: 'grid-outline' },
+      { key: 'posts', icon: 'reels' },
       { key: 'private', icon: 'lock-closed-outline' },
       { key: 'saved', icon: 'bookmark-outline' },
       { key: 'liked', icon: 'heart-outline' },
@@ -28823,18 +29259,52 @@ setShowCamera(true);
 
     // Own profile → global state se (latest DP, name, bio, social links)
     // Dusre ka profile → unke video object se
-    const displayName = cleanDisplayName(name);
-    const displayHandle = profileHandleForDisplay(userId);
+    const currentUid = appAuth.currentUser?.uid || '';
+    const isOwnMasterAdmin =
+      isOwnProfile &&
+      isMasterCreatorAdminIdentity(currentUid, currentEmail, mastiBaseUserId, userId);
+    const displayName = isOwnMasterAdmin
+      ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+      : cleanDisplayName(name);
+    const displayHandle = isOwnMasterAdmin
+      ? MASTER_CREATOR_ADMIN_HANDLE
+      : profileHandleForDisplay(userId);
     const goldenProfileImage = (profileImage && !/dicebear|bottts|robohash/i.test(profileImage))
       ? profileImage
       : (() => {
           try {
-            const s = localStorage.getItem('@masti_saved_profile_dp');
-            return (s && !/dicebear|bottts|robohash/i.test(s)) ? s : '';
-          } catch { return ''; }
+            const perAcc = currentUid ? localStorage.getItem(`@masti_profile_dp_${currentUid}`) : null;
+            if (perAcc && !/dicebear|bottts|robohash/i.test(perAcc)) return perAcc;
+            const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+            if (!currentUid || !lastDpUid || lastDpUid === currentUid) {
+              const s = localStorage.getItem('@masti_saved_profile_dp');
+              if (s && !/dicebear|bottts|robohash/i.test(s)) return s;
+            }
+            return isOwnMasterAdmin
+              ? (readMasterAdminPermanentProfile().profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP)
+              : '';
+          } catch {
+            return isOwnMasterAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '';
+          }
         })();
-    const ownProfileData = { user: displayHandle, name: displayName, userId: displayHandle, bio, profileImage: goldenProfileImage, followers: ownFollowers, following: ownFollowingCount ?? followingUsers.length, youtube, instagram, facebook, backendUserId: mastiBaseUserId, isVerified };
+    const ownAdminPerm = isOwnMasterAdmin ? readMasterAdminPermanentProfile() : null;
+    const ownProfileData = {
+      user: displayHandle,
+      name: displayName,
+      userId: displayHandle,
+      bio: isOwnMasterAdmin ? (bio || ownAdminPerm?.bio || MASTER_CREATOR_ADMIN_BIO) : bio,
+      profileImage: goldenProfileImage,
+      followers: ownFollowers,
+      following: ownFollowingCount ?? followingUsers.length,
+      youtube: isOwnMasterAdmin ? (youtube || ownAdminPerm?.youtube || '') : youtube,
+      instagram: isOwnMasterAdmin ? (instagram || ownAdminPerm?.instagram || '') : instagram,
+      facebook: isOwnMasterAdmin ? (facebook || ownAdminPerm?.facebook || '') : facebook,
+      backendUserId: isOwnMasterAdmin ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : mastiBaseUserId,
+      isVerified: isOwnMasterAdmin ? true : isVerified,
+    };
     const currentProfileUser = isOwnProfile ? ownProfileData : selectedUser;
+    const isSelectedMasterAdmin = !isOwnProfile && isMasterCreatorAdminRecord(currentProfileUser);
+    const selectedAdminPerm = isSelectedMasterAdmin ? readMasterAdminPermanentProfile() : null;
     const selectedVideoProfile = !isOwnProfile
       ? videos.find(v => v.user === currentProfileUser?.user) || {}
       : {};
@@ -28849,6 +29319,7 @@ setShowCamera(true);
       currentProfileUser?.userId,
       currentProfileUser?.username,
       currentProfileUser?.user,
+      ...(isSelectedMasterAdmin ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
     );
     const selectedProfileAvatar = isOwnProfile
       ? goldenProfileImage
@@ -28863,17 +29334,40 @@ setShowCamera(true);
           selectedVideoProfile?.profile?.profileImage,
         ]
           .map(normalizeMastiAvatarUrl)
-          .find(Boolean) || cachedSelectedProfileAvatar;
+          .find(Boolean) ||
+        cachedSelectedProfileAvatar ||
+        (isSelectedMasterAdmin ? selectedAdminPerm?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP : '');
     const displayUser = isOwnProfile
-      ? { ...(videos.find(v => v.user === userId) || {}), ...ownProfileData, profileImage: goldenProfileImage, avatarUrl: goldenProfileImage }
+      ? { ...(videos.find(v => v.user === displayHandle || v.user === userId) || {}), ...ownProfileData, profileImage: goldenProfileImage, avatarUrl: goldenProfileImage }
       : {
           ...selectedVideoProfile,
           ...currentProfileUser,
+          ...(isSelectedMasterAdmin
+            ? {
+                name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+                user: MASTER_CREATOR_ADMIN_HANDLE,
+                userId: MASTER_CREATOR_ADMIN_HANDLE,
+                username: MASTER_CREATOR_ADMIN_USERNAME,
+                backendUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+                mastiBaseUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+                email: MASTER_CREATOR_ADMIN_EMAIL,
+                isVerified: true,
+                bio: currentProfileUser?.bio || selectedAdminPerm?.bio || MASTER_CREATOR_ADMIN_BIO,
+              }
+            : {}),
           profileImage: selectedProfileAvatar,
           avatarUrl: selectedProfileAvatar,
           profile: {
             ...(selectedVideoProfile?.profile ?? {}),
             ...(currentProfileUser?.profile ?? {}),
+            ...(isSelectedMasterAdmin
+              ? {
+                  name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+                  username: MASTER_CREATOR_ADMIN_USERNAME,
+                  userId: MASTER_CREATOR_ADMIN_HANDLE,
+                  isVerified: true,
+                }
+              : {}),
             profileImage: selectedProfileAvatar,
             avatarUrl: selectedProfileAvatar,
           },
@@ -28945,9 +29439,8 @@ setShowCamera(true);
       withdrawalRequestSummary &&
       Date.parse(withdrawalRequestSummary.processAfter) > withdrawalNow,
     );
-    // Pull-to-refresh intentionally blanks the profile content. The custom
-    // refresh icon outside the list is the only indicator shown during it.
-    const profileScreenBlank = profileContentLoading || profilePTR.refreshing;
+    // Keep profile content visible during Instagram-style pull-to-refresh.
+    const profileScreenBlank = profileContentLoading;
 
     return (
       <>
@@ -29661,11 +30154,31 @@ setShowCamera(true);
         </Modal>
         <View style={{ flex: 1, backgroundColor: '#000' }} {...profilePTR.pullHandlers}>
           <StatusBar translucent={true} backgroundColor="transparent" barStyle="light-content" />
-          <PullToRefreshIndicator phase={profilePTR.phase} progress={profilePTR.progress} top={Math.max(64, insets.top + 56)} />
+          <View style={[styles.header, { position: 'relative', top: 0, height: 50 + insets.top, paddingTop: insets.top }]}>
+            <TouchableOpacity onPress={() => {
+              setShowProfileOptionsMenu(false);
+               restoreHomeFeed();
+            }} style={{ marginRight: 12 }}>
+              <Ionicons name="arrow-back" size={24} color="white" />
+            </TouchableOpacity>
+            <View style={{ flex: 1 }} />
+            <TouchableOpacity
+              onPress={() => isOwnProfile
+                ? router.push('/settings')
+                : setShowProfileOptionsMenu(true)}
+              accessibilityLabel={isOwnProfile ? 'Profile settings' : 'Profile options'}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            >
+              <Ionicons name="menu" size={28} color="white" />
+            </TouchableOpacity>
+          </View>
           
           {/* ✅ STICKY TABS - stickyHeaderIndices=[1] se tabs upar chipak jayenge */}
           <ScrollView
-            style={{ flex: 1, backgroundColor: '#000' }}
+            style={[
+              { flex: 1, backgroundColor: '#000' },
+              Platform.OS === 'web' ? ({ overscrollBehaviorY: 'contain' } as any) : null,
+            ]}
             contentContainerStyle={{ paddingBottom: 135 }}
             showsVerticalScrollIndicator={false}
             bounces={true}
@@ -29674,37 +30187,11 @@ setShowCamera(true);
             stickyHeaderIndices={[1]}
             onScroll={profilePTR.onScroll}
             scrollEventThrottle={16}
-            refreshControl={
-              <RefreshControl
-                refreshing={profilePTR.refreshing}
-                onRefresh={profilePTR.onRefresh}
-                tintColor="#ffffff"
-                colors={['#ffffff']}
-                progressBackgroundColor="#171717"
-              />
-            }
           >
             <View>
             <View>
-              <View style={[styles.header, { top: 0, height: 50 + insets.top, paddingTop: insets.top }]}>
-                <TouchableOpacity onPress={() => {
-                  setShowProfileOptionsMenu(false);
-                   restoreHomeFeed();
-                }} style={{ marginRight: 12 }}>
-                  <Ionicons name="arrow-back" size={24} color="white" />
-                </TouchableOpacity>
-                <View style={{ flex: 1 }} />
-                <TouchableOpacity
-                  onPress={() => isOwnProfile
-                    ? router.push('/settings')
-                    : setShowProfileOptionsMenu(true)}
-                  accessibilityLabel={isOwnProfile ? 'Profile settings' : 'Profile options'}
-                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                >
-                  <Ionicons name="menu" size={28} color="white" />
-                </TouchableOpacity>
-              </View>
-              <View style={[styles.profileContent, { marginTop: 40 + insets.top }]}>
+              <InstagramProfileRefreshHeader phase={profilePTR.phase} progress={profilePTR.progress} />
+              <View style={[styles.profileContent, { marginTop: 0 }]}>
                 <TouchableOpacity
                   activeOpacity={isOwnProfile ? 0.75 : 1}
                   onPress={() => isOwnProfile ? pickImage() : null}
@@ -29858,11 +30345,18 @@ setShowCamera(true);
                     style={styles.contentTabItem}
                     onPress={() => changeProfileTab(index)}
                   >
-                    <Ionicons
-                      name={tab.icon}
-                      size={24}
-                      color={profileTabIndex === index ? "white" : "#888"}
-                    />
+                    {tab.key === 'posts' ? (
+                      <ReelsTabIcon
+                        size={24}
+                        color={profileTabIndex === index ? "white" : "#888"}
+                      />
+                    ) : (
+                      <Ionicons
+                        name={tab.icon}
+                        size={24}
+                        color={profileTabIndex === index ? "white" : "#888"}
+                      />
+                    )}
                   </TouchableOpacity>
                 ))}
 

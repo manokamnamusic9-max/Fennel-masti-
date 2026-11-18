@@ -32,6 +32,9 @@ export const Circle: React.FC<any> = ({
 
 export const Rect: React.FC<any> = (props) => <rect {...props} />;
 export const Path: React.FC<any> = (props) => <path {...props} />;
+export const Line: React.FC<any> = (props) => <line {...props} />;
+export const Polygon: React.FC<any> = (props) => <polygon {...props} />;
+export const G: React.FC<any> = (props) => <g {...props} />;
 export const Defs: React.FC<any> = (props) => <defs {...props} />;
 export const LinearGradient: React.FC<any> = (props) => <linearGradient {...props} />;
 export const Stop: React.FC<any> = (props) => <stop {...props} />;
