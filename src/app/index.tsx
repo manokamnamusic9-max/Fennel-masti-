@@ -136,6 +136,7 @@ import {
   collectNotificationIds,
   createIsolatedNotification,
   dedupeNotificationsSemantic,
+  deliverVerificationAwardNotice,
   dismissUserNotifications,
   fetchUserNotifications,
   isNotificationDismissed,
@@ -931,7 +932,7 @@ const FeedLoadingPlaceholder = () => {
   );
 };
 
-const FEED_LOADING_MIN_MS = 1600;
+const FEED_LOADING_MIN_MS = 0;
 const FEED_ERROR_BANNER_DELAY_MS = 1500;
 const DIRECTORY_USERS_CACHE_KEY = '@masti_directory_users_cache_v1';
 
@@ -3199,14 +3200,128 @@ export default function App() {
     setShowProfileOptionsMenu(false);
     const handle = formatProfileHandle(profile?.userId || profile?.user);
     const profileName = cleanDisplayName(profile?.name || 'Masti Video User');
+    const cleanHandle = handle.replace(/^@+/, '');
+    const shareUrl =
+      typeof window !== 'undefined' && window.location?.origin
+        ? `${window.location.origin}/?creator=${encodeURIComponent(cleanHandle || 'user')}`
+        : `https://masti-video.app/@${cleanHandle || 'user'}`;
+    const shareText = `${profileName} (${handle}) — Masti Video par profile dekhein:\n${shareUrl}`;
+
     try {
-      await Share.share({
-        message: `${profileName}\n${handle}\nMasti Video par profile dekhein.`,
-      });
-    } catch (error) {
-      console.log('[Profile] Share failed:', error);
+      if (typeof navigator !== 'undefined' && typeof (navigator as any).share === 'function') {
+        await (navigator as any).share({
+          title: `${profileName} (${handle})`,
+          text: shareText,
+          url: shareUrl,
+        });
+        return;
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
     }
-  }, []);
+
+    try {
+      const result = await Share.share({
+        message: shareText,
+        url: shareUrl,
+      });
+      if (result.action === Share.sharedAction) return;
+    } catch {}
+
+    try {
+      await Clipboard.setStringAsync(shareText);
+      showSuccessToast('Profile link copy ho gayi!');
+    } catch {
+      console.log('[Profile] Share fallback skipped');
+    }
+  }, [showSuccessToast]);
+
+  const submitVideoReport = useCallback(async (video: any, reason: string) => {
+    const me = currentAccountId();
+    const videoId = String(video?.id || '').trim();
+    if (me === 'guest' || !videoId) {
+      Alert.alert('Login required', 'Report karne ke liye pehle login karein.');
+      return;
+    }
+    const creatorId = String(
+      video?.backendUserId || video?.accountId || video?.userId || video?.profile?.id || 'unknown',
+    ).trim();
+    try {
+      await addDoc(collection(db, 'userReports'), {
+        reporterId: me,
+        reportedVideoId: videoId,
+        reportedUserId: creatorId,
+        reportedHandle: video?.userId || video?.profile?.userId || '',
+        reportedName: video?.profile?.name || video?.user || 'Creator',
+        reason,
+        type: 'video',
+        createdAt: serverTimestamp(),
+      });
+      showSuccessToast('Aapki video report receive ho gayi hai. Shukriya.');
+    } catch {
+      Alert.alert('Error', 'Report submit nahi ho saki. Dobara try karein.');
+    }
+  }, [currentAccountId, showSuccessToast]);
+
+  const reportVideo = useCallback((video: any) => {
+    setShowShare(false);
+    setShareSearchQuery('');
+    setTimeout(() => {
+      Alert.alert(
+        'Report Video',
+        'Is video ko report karne ka reason choose karein.',
+        [
+          { text: 'Spam or Misleading', onPress: () => { void submitVideoReport(video, 'Spam'); } },
+          { text: 'Inappropriate Content', onPress: () => { void submitVideoReport(video, 'Inappropriate content'); } },
+          { text: 'Harassment or Abuse', onPress: () => { void submitVideoReport(video, 'Harassment'); } },
+          { text: 'Cancel', style: 'cancel' },
+        ],
+      );
+    }, 200);
+  }, [submitVideoReport]);
+
+  const blockVideoCreator = useCallback(async (video: any) => {
+    const me = currentAccountId();
+    const peer = String(
+      video?.backendUserId ||
+      video?.profile?.mastiBaseUserId ||
+      video?.profile?.id ||
+      video?.accountId ||
+      video?.userId ||
+      video?.username ||
+      '',
+    ).trim();
+    if (me === 'guest' || !peer) {
+      Alert.alert('Login required', 'User block karne ke liye pehle login karein.');
+      return;
+    }
+    const creatorName = cleanDisplayName(video?.profile?.name || video?.user || 'Creator');
+    try {
+      await setDoc(doc(db, 'userBlocks', blockDocId(me, peer)), {
+        blockerId: me,
+        blockedId: peer,
+        blockedName: creatorName,
+        blockedHandle: video?.userId || video?.profile?.userId || '',
+        blockedUsername: video?.username || video?.profile?.username || '',
+        blockedAvatar: video?.userPic || video?.profile?.profileImage || '',
+        createdAt: serverTimestamp(),
+      });
+      setBlockedProfileIds((previous) => ({ ...previous, [peer]: true }));
+      setVideos((previous) =>
+        previous.filter((v) => {
+          const ids = [v?.backendUserId, v?.accountId, v?.userId, v?.profile?.id, v?.profile?.userId]
+            .filter(Boolean)
+            .map((val) => String(val));
+          return !ids.includes(peer);
+        }),
+      );
+      setShowShare(false);
+      setShareSearchQuery('');
+      showSuccessToast(`${creatorName} ko block kar diya gaya.`);
+    } catch {
+      Alert.alert('Error', 'Block save nahi ho saka. Dobara try karein.');
+    }
+  }, [blockDocId, currentAccountId, showSuccessToast]);
 
   const toggleChatBlock = useCallback(async () => {
     const me = currentAccountId();
@@ -3298,6 +3413,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const runSearchRef = useRef<() => Promise<void>>(async () => {});
   const searchQueryRef = useRef('');
   const liveOwnFollowCountsRef = useRef({ followers: 0, following: 0 });
+  const remoteMastiBaseFollowCountsRef = useRef({ followers: 0, following: 0 });
   const [activeTab, setActiveTab] = useState(false);
   // When a profile-grid video is opened, keep the player scoped to that
   // profile instead of continuing through the global For You feed.
@@ -3738,7 +3854,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         : null;
       if (saved && !/dicebear|bottts|robohash/i.test(saved)) return saved;
       if (isMasterCreatorAdminIdentity(cur.uid, cur.email)) {
-        return readMasterAdminPermanentProfile().profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP;
+        return MASTER_CREATOR_ADMIN_DEFAULT_DP;
       }
     } catch {}
     return '';
@@ -3904,9 +4020,15 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const [showVideoQualityPicker, setShowVideoQualityPicker] = useState(false);
   const [layoutPreviewIndex, setLayoutPreviewIndex] = useState<number | null>(null);
   const pendingQualitySeekRef = useRef<{ videoId: string; positionMillis: number } | null>(null);
-  const [feedConnectivity, setFeedConnectivity] = useState<'checking' | 'online' | 'offline'>('online');
+  const [feedConnectivity, setFeedConnectivity] = useState<'checking' | 'online' | 'offline'>(() =>
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'online',
+  );
   const [isFeedInitialLoading, setIsFeedInitialLoading] = useState(true);
-  const feedConnectivityRef = useRef<'checking' | 'online' | 'offline'>('online');
+  const [isLiveFeedLoaded, setIsLiveFeedLoaded] = useState(false);
+  const liveFeedLoadedRef = useRef(false);
+  const feedConnectivityRef = useRef<'checking' | 'online' | 'offline'>(
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'online',
+  );
   const feedConnectivityProbeRef = useRef(false);
   const feedVideoStartedRef = useRef<Record<string, boolean>>({});
   const feedVideoEverReadyRef = useRef<Record<string, boolean>>({});
@@ -3914,15 +4036,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const feedVideoReadyTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const feedInitialLoadingRef = useRef(true);
   const offlineGraceTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
-
-  useEffect(() => {
-    if (showSplash || !isFeedInitialLoading) return;
-    const timer = setTimeout(() => {
-      feedInitialLoadingRef.current = false;
-      setIsFeedInitialLoading(false);
-    }, FEED_LOADING_MIN_MS);
-    return () => clearTimeout(timer);
-  }, [isFeedInitialLoading, showSplash]);
 
   useEffect(() => {
     setFeedErrorBannerReady(false);
@@ -4047,24 +4160,63 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         });
       }
 
+      if (verified && !isMasterCreatorAdminIdentity(accountId, effectiveEmail, resolvedMastiId, userId)) {
+        const primaryOwnId = accountId || resolvedMastiId || userId;
+        const verifiedNotifiedKey = `@masti_verified_notified_${primaryOwnId}`;
+        try {
+          if (!localStorage.getItem(verifiedNotifiedKey)) {
+            localStorage.setItem(verifiedNotifiedKey, 'true');
+            void deliverVerificationAwardNotice({
+              recipientId: primaryOwnId,
+              recipientAliases: ownVerifiedKeys,
+              recipientName: profile.name || userId,
+              recipientAvatar: profile.avatarUrl || profile.profileImage || profileImage,
+            });
+          }
+        } catch {}
+      }
+
       const followersCount = mastiBaseCount(profile.followersCount);
       const followingCount = mastiBaseCount(profile.followingCount);
       if (
         followersCount !== undefined &&
-        followersCount > 0 &&
         followersCount !== 1420 &&
-        followersCount !== 1421 &&
-        liveOwnFollowCountsRef.current.followers === 0
+        followersCount !== 1421
       ) {
-        setOwnFollowers(followersCount);
+        remoteMastiBaseFollowCountsRef.current.followers = Math.max(0, followersCount);
+        const mergedFollowers = Math.max(liveOwnFollowCountsRef.current.followers, followersCount);
+        setOwnFollowers((prev) => (prev === mergedFollowers ? prev : mergedFollowers));
       }
       if (
         followingCount !== undefined &&
-        followingCount > 0 &&
-        followingCount !== 156 &&
-        liveOwnFollowCountsRef.current.following === 0
+        followingCount !== 156
       ) {
-        setOwnFollowingCount(followingCount);
+        remoteMastiBaseFollowCountsRef.current.following = Math.max(0, followingCount);
+        const mergedFollowing = Math.max(liveOwnFollowCountsRef.current.following, followingCount);
+        setOwnFollowingCount((prev) => (prev === mergedFollowing ? prev : mergedFollowing));
+      }
+      if (Array.isArray(profile.likedMediaIds) && profile.likedMediaIds.length > 0) {
+        setLikedVideos((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          profile.likedMediaIds.forEach((rawId: any) => {
+            const idStr = String(rawId || '').trim();
+            if (!idStr) return;
+            if (!next[idStr]) {
+              next[idStr] = true;
+              changed = true;
+            }
+          });
+          return changed ? next : prev;
+        });
+      }
+      if (profile.bio && !bio.trim() && !editProfile && !isSavingProfile) {
+        setBio(String(profile.bio).trim());
+      }
+      if (profile.socialLinks && typeof profile.socialLinks === 'object' && !editProfile && !isSavingProfile) {
+        if (!youtube.trim() && profile.socialLinks.youtube) setYoutube(String(profile.socialLinks.youtube).trim());
+        if (!instagram.trim() && profile.socialLinks.instagram) setInstagram(String(profile.socialLinks.instagram).trim());
+        if (!facebook.trim() && profile.socialLinks.facebook) setFacebook(String(profile.socialLinks.facebook).trim());
       }
 
       const normalizedResolvedBackendId = resolvedMastiId.toLowerCase();
@@ -5235,10 +5387,138 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     ],
   );
 
+  const handleAdminToggleVerification = useCallback(
+    async (target: any) => {
+      if (!target) return;
+      const targetIsVerified = isCreatorVerified(target);
+      const nextVerified = !targetIsVerified;
+      const targetName = cleanDisplayName(target.name || target.username || target.userId || 'Creator');
+      const targetRawHandle = formatProfileHandle(target.userId || target.user || target.username || '');
+      const targetHandle = targetRawHandle.replace(/^@+/, '');
+      const targetId = String(target.mastiBaseUserId || target.id || target.userId || targetHandle).trim();
+      const targetEmail = target.email ? String(target.email).trim().toLowerCase() : undefined;
+      const targetAvatar = normalizeMastiAvatarUrl(target.profileImage || target.avatarUrl || target.avatar || '');
+
+      const targetAliases = Array.from(
+        new Set(
+          [
+            targetId,
+            targetHandle,
+            targetRawHandle,
+            target.userId,
+            target.user,
+            target.username,
+            target.id,
+            target.mastiBaseUserId,
+            targetEmail,
+            ...(Array.isArray(target.aliases) ? target.aliases : []),
+          ]
+            .map(normalizedIdentity)
+            .filter(Boolean),
+        ),
+      );
+
+      // 1. Immediately update hydratedVerifiedMap
+      setHydratedVerifiedMap((previous) => {
+        const next = { ...previous };
+        targetAliases.forEach((k) => {
+          next[k] = nextVerified;
+        });
+        return next;
+      });
+
+      // 2. Immediately update in feed videos if present
+      setVideos((prevVideos) =>
+        prevVideos.map((v) => {
+          const ownerIdentities = getVideoOwnerIdentities(v).map(normalizedIdentity);
+          if (targetAliases.some((a) => ownerIdentities.includes(a))) {
+            return {
+              ...v,
+              isVerified: nextVerified,
+              verified: nextVerified,
+            };
+          }
+          return v;
+        }),
+      );
+
+      // 3. Sync to MastiBase Cloud
+      try {
+        await syncMastiBaseUser({
+          ...target,
+          userId: targetHandle,
+          username: targetHandle,
+          name: targetName,
+          email: targetEmail,
+          mastiBaseUserId: target.mastiBaseUserId || (targetId.startsWith('usr_') ? targetId : undefined),
+          isVerified: nextVerified,
+          verified: nextVerified,
+        });
+      } catch (err) {
+        console.warn('[Admin Verification] MastiBase sync error:', err);
+      }
+
+      // 4. Update on Express server directory & trigger server verification
+      try {
+        await fetch('/api/admin/verify-user', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            targetUserId: targetId,
+            targetAliases,
+            isVerified: nextVerified,
+            adminId: currentAuthUid || mastiBaseUserId,
+            adminEmail: currentAuthEmail,
+          }),
+        });
+      } catch (err) {
+        console.warn('[Admin Verification] Server verify-user error:', err);
+      }
+
+      // 5. Also register in chat directory
+      try {
+        await registerChatDirectoryUser({
+          primaryId: targetId,
+          userId: targetHandle,
+          name: targetName,
+          avatar: targetAvatar,
+          email: targetEmail,
+          mastiBaseUserId: target.mastiBaseUserId || (targetId.startsWith('usr_') ? targetId : undefined),
+          aliases: targetAliases,
+          isVerified: nextVerified,
+        });
+      } catch {}
+
+      // 6. If verified, dispatch deliverVerificationAwardNotice to user's inbox
+      if (nextVerified) {
+        try {
+          await deliverVerificationAwardNotice({
+            recipientId: targetId,
+            recipientAliases: targetAliases,
+            recipientName: targetName,
+            recipientAvatar: targetAvatar,
+          });
+        } catch (err) {
+          console.warn('[Admin Verification] Notice dispatch error:', err);
+        }
+        showSuccessToast(`${targetName} ko Blue Tick de diya gaya hai aur inbox me message bhej diya gaya hai! 🎉`);
+      } else {
+        showSuccessToast(`${targetName} ka Blue Tick hata diya gaya.`);
+      }
+    },
+    [isCreatorVerified, currentAuthUid, mastiBaseUserId, currentAuthEmail, showSuccessToast],
+  );
+
   currentIdentityRef.current = { userId, mastiBaseUserId };
 
   const refetchBackendVideos = useCallback(async (): Promise<{ isError: boolean; error?: any }> => {
     try {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        feedConnectivityRef.current = 'offline';
+        setFeedConnectivity('offline');
+        setFeedLoadError('Videos could not be loaded');
+        return { isError: true };
+      }
       const currentEmail = appAuth.currentUser?.email?.trim().toLowerCase();
       const viewerId = currentEmail || appAuth.currentUser?.uid || undefined;
       const bookmarksPromise = currentEmail
@@ -5247,10 +5527,21 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
             return null;
           })
         : Promise.resolve(null);
-      const feedResult = await getMastiBaseFeed(1, 20, viewerId);
+      const feedResult = await getMastiBaseFeed(1, 100, viewerId);
+      const cameFromCache = Boolean((feedResult as any)?.fromCache);
       const fetchedVideos: any[] = Array.isArray(feedResult)
         ? feedResult
         : (Array.isArray((feedResult as any)?.videos) ? (feedResult as any).videos : []);
+      if (cameFromCache) {
+        feedConnectivityRef.current = 'offline';
+        setFeedConnectivity('offline');
+        if (fetchedVideos.length > 0) {
+          setBackendVideos(fetchedVideos);
+        }
+        return { isError: true };
+      }
+      liveFeedLoadedRef.current = true;
+      setIsLiveFeedLoaded(true);
       setFeedLoadError(null);
       const selfKeys = new Set(
         [
@@ -5463,7 +5754,10 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   }, []);
 
   const scheduleFeedVideoReady = useCallback((videoId: string) => {
-    if (feedVideoEverReadyRef.current[videoId]) return;
+    if (feedVideoEverReadyRef.current[videoId]) {
+      if (liveFeedLoadedRef.current) finishInitialFeedLoading();
+      return;
+    }
 
     const startedAt = feedVideoLoadStartedAtRef.current[videoId] || Date.now();
     const minimumLoadingMs = feedInitialLoadingRef.current ? FEED_LOADING_MIN_MS : 0;
@@ -5474,7 +5768,9 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         delete feedVideoReadyTimersRef.current[videoId];
       }
       feedVideoEverReadyRef.current[videoId] = true;
-      finishInitialFeedLoading();
+      if (liveFeedLoadedRef.current) {
+        finishInitialFeedLoading();
+      }
       setFeedVideoStates((prev) => (
         prev[videoId] === 'ready' ? prev : { ...prev, [videoId]: 'ready' }
       ));
@@ -5484,7 +5780,9 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     feedVideoReadyTimersRef.current[videoId] = setTimeout(() => {
       delete feedVideoReadyTimersRef.current[videoId];
       feedVideoEverReadyRef.current[videoId] = true;
-      finishInitialFeedLoading();
+      if (liveFeedLoadedRef.current) {
+        finishInitialFeedLoading();
+      }
       setFeedVideoStates((prev) => (
         prev[videoId] === 'ready' ? prev : { ...prev, [videoId]: 'ready' }
       ));
@@ -5510,26 +5808,47 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         return;
       }
       const viewerId = appAuth.currentUser?.email?.trim().toLowerCase() || appAuth.currentUser?.uid || undefined;
-      const feed = await getMastiBaseFeed(1, 20, viewerId);
-      if (feed && ((Array.isArray(feed) && feed.length > 0) || (feed.videos && feed.videos.length > 0))) {
+      const feed = await getMastiBaseFeed(1, 100, viewerId);
+      if (feed && !feed.fromCache && feed.fromLiveNetwork) {
         feedConnectivityRef.current = 'online';
         setFeedConnectivity('online');
-      }
-    } catch {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (!liveFeedLoadedRef.current) {
+          void refetchBackendVideos();
+        }
+      } else {
         feedConnectivityRef.current = 'offline';
         setFeedConnectivity('offline');
       }
+    } catch {
+      feedConnectivityRef.current = 'offline';
+      setFeedConnectivity('offline');
     } finally {
       feedConnectivityProbeRef.current = false;
     }
-  }, []);
+  }, [refetchBackendVideos]);
 
-  // ✅ On mount: load feed and poll every 30 seconds
+  // ✅ On mount: load live feed, react immediately to online/offline events, and poll every 30s
   useEffect(() => {
-    feedConnectivityRef.current = 'online';
-    setFeedConnectivity('online');
+    const initialStatus =
+      typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'online';
+    feedConnectivityRef.current = initialStatus;
+    setFeedConnectivity(initialStatus);
     void refetchBackendVideos();
+
+    const handleOnline = () => {
+      feedConnectivityRef.current = 'online';
+      setFeedConnectivity('online');
+      setFeedLoadError(null);
+      void refetchBackendVideos();
+    };
+    const handleOffline = () => {
+      feedConnectivityRef.current = 'offline';
+      setFeedConnectivity('offline');
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnline);
+      window.addEventListener('offline', handleOffline);
+    }
 
     // Auto-poll every 30 seconds so the live feed stays current.
     const pollInterval = setInterval(() => {
@@ -5542,6 +5861,10 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     }, 15000);
 
     return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline);
+        window.removeEventListener('offline', handleOffline);
+      }
       clearInterval(pollInterval);
       clearInterval(connectivityInterval);
       Object.values(offlineGraceTimersRef.current).forEach(clearTimeout);
@@ -8505,6 +8828,32 @@ const forYouPlaybackVideos = useMemo(() => {
   reelsAdManager.isNative,
 ]);
 
+useEffect(() => {
+  if (!isFeedInitialLoading || !isLiveFeedLoaded) return;
+  if (forYouPlaybackVideos.length === 0) {
+    finishInitialFeedLoading();
+    return;
+  }
+  const activeFirst = forYouPlaybackVideos[currentVideoIndex] || forYouPlaybackVideos[0];
+  const firstId = activeFirst?.id ? String(activeFirst.id) : '';
+  if (
+    activeFirst?.isSponsoredAd ||
+    (firstId &&
+      (feedVideoEverReadyRef.current[firstId] ||
+        feedVideoStates[firstId] === 'ready' ||
+        feedVideoStates[firstId] === 'error'))
+  ) {
+    finishInitialFeedLoading();
+  }
+}, [
+  isFeedInitialLoading,
+  isLiveFeedLoaded,
+  forYouPlaybackVideos,
+  currentVideoIndex,
+  feedVideoStates,
+  finishInitialFeedLoading,
+]);
+
 const followingPlaybackVideos = useMemo(() => {
   if (!shouldInjectReelsAds) return followingBaseVideos;
   return injectSponsoredAdsIntoFeed(followingBaseVideos, {
@@ -9591,11 +9940,9 @@ useEffect(() => {
               : '';
           }
         })();
-        candidateHydratedDp =
-          savedPendingProfileImage ||
-          savedProfileImage ||
-          accountSavedDp ||
-          (isMasterAdmin ? masterAdminBackup?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP : '');
+        candidateHydratedDp = isMasterAdmin
+          ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+          : (savedPendingProfileImage || savedProfileImage || accountSavedDp || '');
         if (candidateHydratedDp) {
           setProfileImage(candidateHydratedDp);
           try {
@@ -9921,15 +10268,33 @@ useEffect(() => {
                     return next;
                   });
                 }
+
+                const remoteAvatar = normalizeMastiAvatarUrl(
+                  remoteProfile.avatarUrl || remoteProfile.profileImage || '',
+                );
+
+                if (remoteVerified && !isMasterAdmin) {
+                  const primaryOwnId = accountId || resolvedRemoteId || effectiveHandle;
+                  const verifiedNotifiedKey = `@masti_verified_notified_${primaryOwnId}`;
+                  try {
+                    if (!localStorage.getItem(verifiedNotifiedKey)) {
+                      localStorage.setItem(verifiedNotifiedKey, 'true');
+                      void deliverVerificationAwardNotice({
+                        recipientId: primaryOwnId,
+                        recipientAliases: bootVerifiedKeys,
+                        recipientName: remoteProfile.name || effectiveHandle,
+                        recipientAvatar: remoteAvatar || profileImage,
+                      });
+                    }
+                  } catch {}
+                }
+
                 void saveProfileCoreRecord(accountId, {
                   isVerified: remoteVerified,
                   ...(resolvedRemoteId ? { mastiBaseUserId: resolvedRemoteId } : {}),
                 }).catch(() => {});
-                const remoteAvatar = normalizeMastiAvatarUrl(
-                  remoteProfile.avatarUrl || remoteProfile.profileImage || '',
-                );
-                if (!candidateHydratedDp && !remoteDpUrl && (remoteAvatar || isMasterAdmin)) {
-                  remoteDpUrl = remoteAvatar || masterAdminBackup?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP;
+                if (isMasterAdmin || (!candidateHydratedDp && !remoteDpUrl && remoteAvatar)) {
+                  remoteDpUrl = isMasterAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : remoteAvatar;
                   setProfileImage(remoteDpUrl);
                   try {
                     localStorage.setItem('@masti_saved_profile_dp', remoteDpUrl);
@@ -9978,22 +10343,37 @@ useEffect(() => {
                 const remoteFollowersCount = mastiBaseCount(remoteProfile.followersCount);
                 if (
                   remoteFollowersCount !== undefined &&
-                  remoteFollowersCount > 0 &&
                   remoteFollowersCount !== 1420 &&
-                  remoteFollowersCount !== 1421 &&
-                  liveOwnFollowCountsRef.current.followers === 0
+                  remoteFollowersCount !== 1421
                 ) {
-                  liveOwnFollowCountsRef.current.followers = remoteFollowersCount;
-                  setOwnFollowers(remoteFollowersCount);
+                  remoteMastiBaseFollowCountsRef.current.followers = Math.max(0, remoteFollowersCount);
+                  const mergedFollowers = Math.max(liveOwnFollowCountsRef.current.followers, remoteFollowersCount);
+                  liveOwnFollowCountsRef.current.followers = mergedFollowers;
+                  setOwnFollowers(mergedFollowers);
                 }
                 const remoteFollowingCount = mastiBaseCount(remoteProfile.followingCount);
                 if (
                   remoteFollowingCount !== undefined &&
-                  remoteFollowingCount > 0 &&
-                  liveOwnFollowCountsRef.current.following === 0
+                  remoteFollowingCount !== 156
                 ) {
-                  liveOwnFollowCountsRef.current.following = remoteFollowingCount;
-                  setOwnFollowingCount(remoteFollowingCount);
+                  remoteMastiBaseFollowCountsRef.current.following = Math.max(0, remoteFollowingCount);
+                  const mergedFollowing = Math.max(liveOwnFollowCountsRef.current.following, remoteFollowingCount);
+                  liveOwnFollowCountsRef.current.following = mergedFollowing;
+                  setOwnFollowingCount(mergedFollowing);
+                }
+                if (Array.isArray(remoteProfile.likedMediaIds) && remoteProfile.likedMediaIds.length > 0) {
+                  setLikedVideos((prev) => {
+                    const next = { ...prev };
+                    let changed = false;
+                    remoteProfile.likedMediaIds.forEach((rawId: any) => {
+                      const idStr = String(rawId || '').trim();
+                      if (idStr && !next[idStr]) {
+                        next[idStr] = true;
+                        changed = true;
+                      }
+                    });
+                    return changed ? next : prev;
+                  });
                 }
               }
 
@@ -10001,12 +10381,10 @@ useEffect(() => {
                 effectiveName = MASTER_CREATOR_ADMIN_DISPLAY_NAME;
                 effectiveHandle = MASTER_CREATOR_ADMIN_HANDLE;
                 effectiveHasRealHandle = true;
-                if (!remoteDpUrl) {
-                  remoteDpUrl = masterAdminBackup?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP;
-                }
+                remoteDpUrl = MASTER_CREATOR_ADMIN_DEFAULT_DP;
                 saveMasterAdminPermanentProfile({
                   bio: effectiveBio || masterAdminBackup?.bio || MASTER_CREATOR_ADMIN_BIO,
-                  profileImage: remoteDpUrl,
+                  profileImage: MASTER_CREATOR_ADMIN_DEFAULT_DP,
                   youtube: effectiveSocial.youtube,
                   instagram: effectiveSocial.instagram,
                   facebook: effectiveSocial.facebook,
@@ -10253,8 +10631,12 @@ useEffect(() => {
         return tKeys.some((k) => ownerIdentities.has(k));
       });
       const { records, duplicateDocIds } = dedupeFollowDocs(matchingDocs, 'follower', ownerIdentities);
-      liveOwnFollowCountsRef.current.followers = records.length;
-      setOwnFollowers((prev) => (prev === records.length ? prev : records.length));
+      const effectiveFollowersCount = Math.max(
+        records.length,
+        remoteMastiBaseFollowCountsRef.current.followers,
+      );
+      liveOwnFollowCountsRef.current.followers = effectiveFollowersCount;
+      setOwnFollowers((prev) => (prev === effectiveFollowersCount ? prev : effectiveFollowersCount));
       const nextSig = followRecordsSignature(records);
       setFollowersList((prev) => (followRecordsSignature(prev) === nextSig ? prev : records));
       if (duplicateDocIds.length > 0) {
@@ -10336,10 +10718,14 @@ useEffect(() => {
         }
       });
       const nextFollowing = Array.from(merged.values());
-      liveOwnFollowCountsRef.current.following = nextFollowing.length;
+      const effectiveFollowingCount = Math.max(
+        nextFollowing.length,
+        remoteMastiBaseFollowCountsRef.current.following,
+      );
+      liveOwnFollowCountsRef.current.following = effectiveFollowingCount;
       setFollowingUserAliases((prev) => (sameStringArray(prev, safeAliases) ? prev : safeAliases));
       setFollowingUsers((prev) => (sameStringArray(prev, nextFollowing) ? prev : nextFollowing));
-      setOwnFollowingCount((prev) => (prev === nextFollowing.length ? prev : nextFollowing.length));
+      setOwnFollowingCount((prev) => (prev === effectiveFollowingCount ? prev : effectiveFollowingCount));
       if (duplicateDocIds.length > 0) {
         duplicateDocIds.forEach((dupId) => {
           void deleteDoc(doc(db, 'follows', dupId)).catch(() => {});
@@ -10414,7 +10800,7 @@ useEffect(() => {
           remoteProfile.profile?.profileImage,
       );
       const remoteAvatar = isMasterAdminProfile
-        ? (rawRemoteAvatar || adminPerm?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP)
+        ? MASTER_CREATOR_ADMIN_DEFAULT_DP
         : rawRemoteAvatar;
       const remoteName = isMasterAdminProfile
         ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
@@ -10472,13 +10858,15 @@ useEffect(() => {
         }
         const currentProfile = current.profile ?? {};
 
-        const avatar = remoteAvatar || normalizeMastiAvatarUrl(
-          currentProfile.avatarUrl ??
-            currentProfile.profileImage ??
-            current.profileImage ??
-            current.avatarUrl ??
-            current.profilePic,
-        );
+        const avatar = isMasterAdminProfile
+          ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+          : (remoteAvatar || normalizeMastiAvatarUrl(
+              currentProfile.avatarUrl ??
+                currentProfile.profileImage ??
+                current.profileImage ??
+                current.avatarUrl ??
+                current.profilePic,
+            ));
         const socialLinks = {
           ...(currentProfile.socialLinks ?? {}),
           ...(current.socialLinks ?? {}),
@@ -10684,8 +11072,14 @@ useEffect(() => {
     const targetOwnerIdentities = new Set(
       targetIdentities.map(normalizedIdentity).filter(Boolean),
     );
-    let followers = 0;
-    let following = 0;
+    const remoteBaselineFollowers = Number(
+      activeSelectedUser.followersCount ?? activeSelectedUser.followers ?? activeSelectedUser.profile?.followersCount ?? 0,
+    ) || 0;
+    const remoteBaselineFollowing = Number(
+      activeSelectedUser.followingCount ?? activeSelectedUser.following ?? activeSelectedUser.profile?.followingCount ?? 0,
+    ) || 0;
+    let followers = remoteBaselineFollowers;
+    let following = remoteBaselineFollowing;
     const publishCounts = () => {
       setSelectedProfileCounts((prev) =>
         prev &&
@@ -10726,8 +11120,14 @@ useEffect(() => {
       });
       const dedupedFollowers = dedupeFollowDocs(followerDocs, 'follower', targetOwnerIdentities);
       const dedupedFollowing = dedupeFollowDocs(followingDocs, 'followee', targetOwnerIdentities);
-      followers = dedupedFollowers.records.length;
-      following = dedupedFollowing.records.length;
+      const liveRemoteFollowers = Number(
+        selectedUserRef.current?.followersCount ?? selectedUserRef.current?.followers ?? remoteBaselineFollowers,
+      ) || 0;
+      const liveRemoteFollowing = Number(
+        selectedUserRef.current?.followingCount ?? selectedUserRef.current?.following ?? remoteBaselineFollowing,
+      ) || 0;
+      followers = Math.max(dedupedFollowers.records.length, liveRemoteFollowers);
+      following = Math.max(dedupedFollowing.records.length, liveRemoteFollowing);
       const nextFollowerSig = followRecordsSignature(dedupedFollowers.records);
       const nextFollowingSig = followRecordsSignature(dedupedFollowing.records);
       setSelectedProfileFollowersList((prev) =>
@@ -10758,6 +11158,21 @@ useEffect(() => {
   }, [isProfile, selectedProfileLookupKey, userId]);
 
   const notificationActorLabel = (notification: any) => {
+    if (
+      isMasterCreatorAdminIdentity(
+        notification?.actorId,
+        notification?.senderId,
+        notification?.fromUserId,
+        notification?.username,
+        notification?.userName,
+        notification?.fromUserName,
+        notification?.actorName,
+        notification?.userId,
+        ...(Array.isArray(notification?.senderAliases) ? notification.senderAliases : []),
+      )
+    ) {
+      return MASTER_CREATOR_ADMIN_DISPLAY_NAME;
+    }
     const placeholderLabels = new Set([
       'someone',
       'a fan',
@@ -11247,7 +11662,15 @@ useEffect(() => {
     );
     const ownerIdentities = getVideoOwnerIdentities(item);
 
+    const isCurrentUserAdmin = isMasterCreatorAdminIdentity(
+      currentUid,
+      currentEmail,
+      mastiBaseUserId,
+      userId,
+    );
+
     return (
+      (isCurrentUserAdmin && isMasterCreatorAdminRecord(item)) ||
       (Boolean(currentHandle) && Boolean(videoHandle) && currentHandle === videoHandle) ||
       (Boolean(currentHandle) && ownerIdentities.includes(currentHandle)) ||
       (Boolean(currentUid) && (
@@ -11416,11 +11839,25 @@ useEffect(() => {
   };
 
   const resolveActivityProfilePic = (activity: any) => {
+    if (
+      isMasterCreatorAdminIdentity(
+        activity?.actorId,
+        activity?.senderId,
+        activity?.fromUserId,
+        activity?.userId,
+        activity?.userName,
+        activity?.fromUserName,
+        activity?.actorName,
+        ...(Array.isArray(activity?.senderAliases) ? activity.senderAliases : []),
+      )
+    ) {
+      return MASTER_CREATOR_ADMIN_DEFAULT_DP;
+    }
     const rawPic = activity?.profilePic || activity?.fromProfilePic || activity?.avatar || activity?.userAvatar;
     if (
       rawPic &&
       typeof rawPic === 'string' &&
-      !/dicebear|bottts|robohash|images\.unsplash\.com\/photo-1534528741775/i.test(rawPic)
+      !/dicebear|bottts|robohash|images\.unsplash\.com\/photo-1534528741775|mb_avatar_1794937509074_6edfe27c/i.test(rawPic)
     ) {
       return rawPic;
     }
@@ -11493,24 +11930,24 @@ useEffect(() => {
     if (!isLoggedIn || !uid || uid !== accountId || editProfile || isSavingProfile) return;
     const currentEmail = appAuth.currentUser?.email?.trim().toLowerCase() || '';
     const isMasterAdmin = isMasterCreatorAdminIdentity(uid, currentEmail, mastiBaseUserId, userId);
-    const savedDp = (profileImage && !/dicebear|bottts|robohash/i.test(profileImage))
-      ? profileImage
-      : (() => {
-          try {
-            const perAcc = localStorage.getItem(`@masti_profile_dp_${uid}`) || '';
-            if (perAcc && !/dicebear|bottts|robohash/i.test(perAcc)) return perAcc;
-            const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
-            if (!lastDpUid || lastDpUid === uid) {
-              const s = localStorage.getItem('@masti_saved_profile_dp');
-              if (s && !/dicebear|bottts|robohash/i.test(s)) return s;
+    const savedDp = isMasterAdmin
+      ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+      : (profileImage && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(profileImage))
+        ? profileImage
+        : (() => {
+            try {
+              const perAcc = localStorage.getItem(`@masti_profile_dp_${uid}`) || '';
+              if (perAcc && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(perAcc)) return perAcc;
+              const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+              if (!lastDpUid || lastDpUid === uid) {
+                const s = localStorage.getItem('@masti_saved_profile_dp');
+                if (s && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(s)) return s;
+              }
+              return '';
+            } catch {
+              return '';
             }
-            return isMasterAdmin
-              ? (readMasterAdminPermanentProfile().profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP)
-              : '';
-          } catch {
-            return isMasterAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '';
-          }
-        })();
+          })();
     if (savedDp) {
       try {
         localStorage.setItem('@masti_saved_profile_dp', savedDp);
@@ -13083,10 +13520,17 @@ useEffect(() => {
 
   const openUserProfile = (user) => {
     const currentEmail = appAuth.currentUser?.email?.trim().toLowerCase();
+    const isSignedInAdmin = isMasterCreatorAdminIdentity(
+      appAuth.currentUser?.uid,
+      currentEmail,
+      mastiBaseUserId,
+      userId,
+    );
     // A backend video can retain its old username after the creator edits their
     // handle. Use the stable MastiBase owner ID/email before comparing handles.
     const isOwnProfile =
-      (userId && (
+      (isSignedInAdmin && isMasterCreatorAdminRecord(user))
+      || (userId && (
         normalizedIdentity(user?.user) === normalizedIdentity(userId) ||
         normalizedIdentity(user?.userId) === normalizedIdentity(userId) ||
         normalizedIdentity(user?.username) === normalizedIdentity(userId)
@@ -13164,7 +13608,7 @@ useEffect(() => {
         localStorage.setItem('@masti_last_dp_uid', accountId);
         localStorage.setItem(`@masti_profile_dp_${accountId}`, uri);
         if (isMasterAdmin) {
-          saveMasterAdminPermanentProfile({ profileImage: uri });
+          saveMasterAdminPermanentProfile({ profileImage: uri, hasCustomDp: true });
         }
       } catch {}
       const previousImage = profileImageUploadUri
@@ -13219,7 +13663,7 @@ useEffect(() => {
               localStorage.setItem('@masti_last_dp_uid', accountId);
               localStorage.setItem(`@masti_profile_dp_${accountId}`, cloudUrl);
               if (isMasterAdmin) {
-                saveMasterAdminPermanentProfile({ profileImage: cloudUrl });
+                saveMasterAdminPermanentProfile({ profileImage: cloudUrl, hasCustomDp: true });
               }
             } catch {}
             setProfileImage(cloudUrl);
@@ -13869,16 +14313,23 @@ useEffect(() => {
           synced.profileImage ||
           '',
       );
-      const isRobot = (u: any) => !u || typeof u !== 'string' || /dicebear|bottts|robohash/i.test(u);
+      const permAdminAfterSave = isMasterAdmin ? readMasterAdminPermanentProfile() : null;
+      const isRobot = (u: any) => !u || typeof u !== 'string' || /dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(u);
       let appAvatar = '';
-      if (candidateUserPhoto && !isRobot(candidateUserPhoto)) {
+      if (isMasterAdmin) {
+        if (permAdminAfterSave?.hasCustomDp && candidateUserPhoto && !isRobot(candidateUserPhoto)) {
+          appAvatar = candidateUserPhoto;
+        } else if (permAdminAfterSave?.hasCustomDp && returnedAvatarUrl && !isRobot(returnedAvatarUrl)) {
+          appAvatar = returnedAvatarUrl;
+        } else {
+          appAvatar = MASTER_CREATOR_ADMIN_DEFAULT_DP;
+        }
+      } else if (candidateUserPhoto && !isRobot(candidateUserPhoto)) {
         appAvatar = candidateUserPhoto;
       } else if (returnedAvatarUrl && !isRobot(returnedAvatarUrl)) {
         appAvatar = returnedAvatarUrl;
       } else if (localSnapshot.profileImage && !isRobot(localSnapshot.profileImage)) {
         appAvatar = localSnapshot.profileImage;
-      } else if (isMasterAdmin) {
-        appAvatar = readMasterAdminPermanentProfile().profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP;
       }
       if (appAvatar && !isRobot(appAvatar)) {
         try {
@@ -21586,8 +22037,18 @@ const FiltersModal = () => {
   };
 
   const FollowersModal = ({ visible, type, onClose }) => {
-    const isOwn = !selectedUser || normalizedIdentity(selectedUser.user || selectedUser.userId) === normalizedIdentity(userId);
-    const currentUser = selectedUser || { user: userId, name, followers: ownFollowers, following: followingUsers.length };
+    const isSignedInAdminModal = isMasterCreatorAdminIdentity(
+      appAuth.currentUser?.uid,
+      appAuth.currentUser?.email,
+      mastiBaseUserId,
+      userId,
+    );
+    const isOwn = !selectedUser
+      || (isSignedInAdminModal && isMasterCreatorAdminRecord(selectedUser))
+      || normalizedIdentity(selectedUser.user || selectedUser.userId) === normalizedIdentity(userId);
+    const currentUser = (!isOwn && selectedUser)
+      ? selectedUser
+      : { user: userId, name, followers: ownFollowers, following: ownFollowingCount ?? followingUsers.length };
     const displayUser = videos.find(v => v.user === currentUser.user) || currentUser;
 
     const enrichFollowModalUser = (seed: any) => {
@@ -23865,6 +24326,70 @@ setShowCamera(true);
                 </Text>
               </TouchableOpacity>
 
+              {/* Report Video (UGC Safety) */}
+              {!isVideoOwnedByCurrentUser(currentVideoItem) && (
+                <TouchableOpacity
+                  style={{ alignItems: 'center', width: 68 }}
+                  onPress={() => reportVideo(currentVideoItem)}
+                >
+                  <View style={{
+                    width: 58,
+                    height: 58,
+                    borderRadius: 14,
+                    backgroundColor: '#2A2A2A',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    marginBottom: 6,
+                  }}>
+                    <Ionicons name="flag-outline" size={24} color="#FFD60A" />
+                  </View>
+                  <Text style={{ color: '#fff', fontSize: 11, textAlign: 'center' }}>
+                    Report
+                  </Text>
+                </TouchableOpacity>
+              )}
+
+              {/* Block Creator (UGC Safety) */}
+              {!isVideoOwnedByCurrentUser(currentVideoItem) && (
+                <TouchableOpacity
+                  style={{ alignItems: 'center', width: 68 }}
+                  onPress={() => {
+                    const creatorName = cleanDisplayName(
+                      currentVideoItem?.profile?.name || currentVideoItem?.user || 'Creator',
+                    );
+                    Alert.alert(
+                      `Block ${creatorName}?`,
+                      'Blocked creator ke videos aapke feed mein nahi dikhenge.',
+                      [
+                        { text: 'Cancel', style: 'cancel' },
+                        {
+                          text: 'Block',
+                          style: 'destructive',
+                          onPress: () => {
+                            void blockVideoCreator(currentVideoItem);
+                          },
+                        },
+                      ],
+                    );
+                  }}
+                >
+                  <View style={{
+                    width: 58,
+                    height: 58,
+                    borderRadius: 14,
+                    backgroundColor: '#2A2A2A',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    marginBottom: 6,
+                  }}>
+                    <Ionicons name="ban-outline" size={24} color="#FF3B30" />
+                  </View>
+                  <Text style={{ color: '#FF3B30', fontSize: 11, textAlign: 'center' }}>
+                    Block
+                  </Text>
+                </TouchableOpacity>
+              )}
+
             </View>
           </ScrollView>
 
@@ -24086,13 +24611,12 @@ setShowCamera(true);
     };
     const normalizeAdminSearchEntry = (entry: any) => {
       if (!isMasterCreatorAdminRecord(entry)) return entry;
-      const perm = readMasterAdminPermanentProfile();
       return {
         ...entry,
         user: MASTER_CREATOR_ADMIN_HANDLE,
         userId: MASTER_CREATOR_ADMIN_HANDLE,
         name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-        profileImage: entry.profileImage || perm.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP,
+        profileImage: MASTER_CREATOR_ADMIN_DEFAULT_DP,
         isVerified: true,
         backendUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
         email: MASTER_CREATOR_ADMIN_EMAIL,
@@ -25505,10 +26029,12 @@ setShowCamera(true);
     const shouldShowFeedVideoState =
       isActiveFeedVideo &&
       (displayedFeedVideoState === 'error' ||
-        (displayedFeedVideoState === 'loading' &&
-          !feedVideoHasBeenReady &&
-          !activeTab &&
-          isFeedInitialLoading));
+        (!activeTab &&
+          feedConnectivity !== 'offline' &&
+          (!isLiveFeedLoaded ||
+            (displayedFeedVideoState === 'loading' &&
+              !feedVideoHasBeenReady &&
+              isFeedInitialLoading))));
     return (
       <View style={[styles.videoFullScreen, { width, height }]}>
         {/* ✅ ADDED: double-tap-to-like wrapper around the video */}
@@ -25533,7 +26059,7 @@ setShowCamera(true);
                 usePoster={isRenderableThumbnail(item.thumbnail || item.thumbnailUrl)}
                 style={[
                   StyleSheet.absoluteFillObject,
-                  { opacity: feedVideoHasBeenReady ? 1 : 0 },
+                  { opacity: feedVideoHasBeenReady && !shouldShowFeedVideoState ? 1 : 0 },
                 ]}
                 resizeMode="cover"
                 shouldPlay={
@@ -25545,6 +26071,7 @@ setShowCamera(true);
                 }
                 isLooping
                 isMuted={
+                  shouldShowFeedVideoState ||
                   !feedVideoHasBeenReady ||
                   Boolean(
                     shouldPlaySeparateSongAudio(item) &&
@@ -25554,7 +26081,7 @@ setShowCamera(true);
                 useNativeControls={false}
                 rate={1.0}
                 volume={
-                  !feedVideoHasBeenReady
+                  shouldShowFeedVideoState || !feedVideoHasBeenReady
                     ? 0
                     : shouldPlaySeparateSongAudio(item)
                       ? Math.max(0, Math.min(1, (typeof item.originalSoundVol === 'number' ? item.originalSoundVol : 0) / 100))
@@ -26160,7 +26687,7 @@ setShowCamera(true);
         )}
       </View>
     );
-  }, [activeTab, adsConfig, likedVideos, savedVideos, followingUsers, expandedVideoDetailsId, currentVideoIndex, isSponsoredAdOverlayBlocked, selectedFilter, selectedEffect, videoComments, liveLikeCounts, viewCounts, shareCounts, saveCounts, showCamera, recordedVideoUri, isUploading, isManuallyPaused, showSoundDetail, requireAuth, skipSponsoredAdSlot, feedConnectivity, feedVideoStates, feedVideoRetryKeys, feedVideoProgressiveFallbacks, mastiVideoQuality, refetchBackendVideos, clearOfflineVideoGraceTimer, scheduleOfflineVideoError, finishInitialFeedLoading, isFeedInitialLoading, layoutPreviewIndex, profilePlaybackUserId, insets.top, insets.bottom, themeBorderRadius, themeFontFamily, themePrimaryColor, isDarkTheme, isCreatorVerified, isVideoOwnedByCurrentUser, postTagCandidates, openExternalAdLink, width, height]);
+  }, [activeTab, adsConfig, likedVideos, savedVideos, followingUsers, expandedVideoDetailsId, currentVideoIndex, isSponsoredAdOverlayBlocked, selectedFilter, selectedEffect, videoComments, liveLikeCounts, viewCounts, shareCounts, saveCounts, showCamera, recordedVideoUri, isUploading, isManuallyPaused, showSoundDetail, requireAuth, skipSponsoredAdSlot, feedConnectivity, feedVideoStates, feedVideoRetryKeys, feedVideoProgressiveFallbacks, mastiVideoQuality, refetchBackendVideos, clearOfflineVideoGraceTimer, scheduleOfflineVideoError, finishInitialFeedLoading, isFeedInitialLoading, isLiveFeedLoaded, layoutPreviewIndex, profilePlaybackUserId, insets.top, insets.bottom, themeBorderRadius, themeFontFamily, themePrimaryColor, isDarkTheme, isCreatorVerified, isVideoOwnedByCurrentUser, postTagCandidates, openExternalAdLink, width, height]);
 
   const renderRemoteLayoutItem = useCallback(({ item, index }) => {
     if (!item) return null;
@@ -26353,7 +26880,7 @@ setShowCamera(true);
               }}
             >
               {profileImage ? (
-                <Image source={{ uri: profileImage }} style={{ width: 116, height: 116, borderRadius: 58 }} />
+                <Image source={{ uri: profileImage }} style={{ width: 116, height: 116, borderRadius: 58 }} resizeMode="cover" />
               ) : (
                 <Ionicons name="camera" size={42} color="#ffffff" />
               )}
@@ -28733,17 +29260,31 @@ setShowCamera(true);
                         convTokens.has(messagingIdentity(peer)) ||
                         convTokens.has(normalizedIdentity(peer.userId || peer.user || peer.email)),
                     );
-                    const visibleUserId =
-                      matchingFriend?.userId ||
-                      matchingFriend?.user ||
-                      conversation.peerUserId ||
-                      conversation.peerId;
+                    const isAdminConv = isMasterCreatorAdminIdentity(
+                      conversation.peerId,
+                      conversation.peerName,
+                      conversation.peerUserId,
+                      conversation.peerEmail,
+                      ...(conversation.peerAliases || []),
+                    );
+                    const visibleUserId = isAdminConv
+                      ? MASTER_CREATOR_ADMIN_HANDLE
+                      : (matchingFriend?.userId ||
+                          matchingFriend?.user ||
+                          conversation.peerUserId ||
+                          conversation.peerId);
+                    const resolvedPeerName = isAdminConv
+                      ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+                      : (conversation.peerName || conversation.peerId);
+                    const resolvedPeerAvatar = isAdminConv
+                      ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+                      : (conversation.peerAvatar || '');
                     const chatPeer: ChatListItem = {
                       id: conversation.peerId,
-                      name: conversation.peerName || conversation.peerId,
-                      avatar: conversation.peerAvatar || '',
+                      name: resolvedPeerName,
+                      avatar: resolvedPeerAvatar,
                       email: matchingFriend?.email || conversation.peerEmail,
-                      mastiBaseUserId: conversation.peerId,
+                      mastiBaseUserId: isAdminConv ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : conversation.peerId,
                       authUid: conversation.peerAuthId || undefined,
                       userId: visibleUserId,
                       peerAliases: conversation.peerAliases,
@@ -28760,7 +29301,7 @@ setShowCamera(true);
                         key={`conv-${conversation.conversationId || conversation.peerId || 'c'}-${convIdx}`}
                         onPress={() => openChat(chatPeer)}
                         accessibilityRole="button"
-                        accessibilityLabel={`Open chat with ${conversation.peerName || conversation.peerId}`}
+                        accessibilityLabel={`Open chat with ${resolvedPeerName}`}
                         testID={`chat-conversation-${conversation.peerId}`}
                         style={{
                           minHeight: 82,
@@ -28773,10 +29314,11 @@ setShowCamera(true);
                         }}
                       >
                         <View style={{ position: 'relative' }}>
-                          {conversation.peerAvatar ? (
+                          {resolvedPeerAvatar ? (
                             <Image
-                              source={{ uri: conversation.peerAvatar }}
+                              source={{ uri: resolvedPeerAvatar }}
                               style={{ width: 48, height: 48, borderRadius: 24, backgroundColor: '#252525' }}
+                              resizeMode="cover"
                             />
                           ) : (
                             <View style={{
@@ -28797,7 +29339,7 @@ setShowCamera(true);
                         <View style={{ flex: 1, marginLeft: 13 }}>
                           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                             <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', flexShrink: 1 }} numberOfLines={1}>
-                              {conversation.peerName || conversation.peerId}
+                              {resolvedPeerName}
                             </Text>
                             {isCreatorVerified(chatPeer) && <VerifiedBadge size={14} />}
                           </View>
@@ -28983,7 +29525,14 @@ setShowCamera(true);
                 }
                 return filtered.map((activity, actIdx) => {
                   const activityType = String(activity.type ?? '').toLowerCase();
-                  const isMessageActivity = [
+                  const isVerificationActivity = [
+                    'verification',
+                    'verify',
+                    'verified',
+                    'blue_tick',
+                    'badge',
+                  ].includes(activityType);
+                  const isMessageActivity = isVerificationActivity || [
                     'message',
                     'admin_message',
                     'support_chat_message',
@@ -29011,8 +29560,40 @@ setShowCamera(true);
                     : null;
 
                   // Helper: user ka profile kholne ke liye object banana
-                  const activityUserObj = { userId: activity.userId, profilePic: activity.profilePic, user: activity.userId };
+                  const isAdminActor = isMasterCreatorAdminIdentity(
+                    activity?.actorId,
+                    activity?.senderId,
+                    activity?.fromUserId,
+                    activity?.userId,
+                    activity?.userName,
+                    activity?.fromUserName,
+                    ...(Array.isArray(activity?.senderAliases) ? activity.senderAliases : []),
+                  );
+                  const activityUserObj = isAdminActor
+                    ? {
+                        userId: MASTER_CREATOR_ADMIN_HANDLE,
+                        user: MASTER_CREATOR_ADMIN_HANDLE,
+                        name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+                        profilePic: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+                        mastiBaseUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+                        email: MASTER_CREATOR_ADMIN_EMAIL,
+                      }
+                    : { userId: activity.userId, profilePic: activity.profilePic, user: activity.userId };
                   const openActivityProfile = () => {
+                    if (isVerificationActivity) {
+                      const officialAdminUser: ChatListItem = {
+                        id: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+                        userId: MASTER_CREATOR_ADMIN_USERNAME,
+                        name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+                        avatar: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+                        email: MASTER_CREATOR_ADMIN_EMAIL,
+                        mastiBaseUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
+                        conversationId: chatConversationId(currentMessagingId, MASTER_CREATOR_ADMIN_MASTIBASE_ID),
+                      };
+                      setShowInbox(false);
+                      openChat(officialAdminUser);
+                      return;
+                    }
                     setShowInbox(false);
                     openUserProfile(activityUserObj);
                   };
@@ -29107,7 +29688,7 @@ setShowCamera(true);
                     <TouchableOpacity activeOpacity={0.7} onPress={openActivityProfile}>
                       <View style={{ position: 'relative' }}>
                         {activity.profilePic ? (
-                          <Image source={{ uri: activity.profilePic }} style={{ width: 50, height: 50, borderRadius: 25, backgroundColor: '#333' }} />
+                          <Image source={{ uri: activity.profilePic }} style={{ width: 50, height: 50, borderRadius: 25, backgroundColor: '#333' }} resizeMode="cover" />
                         ) : (
                           <View style={{ width: 50, height: 50, borderRadius: 25, backgroundColor: '#262626', alignItems: 'center', justifyContent: 'center' }}>
                             <Ionicons name="person" size={24} color="#888" />
@@ -29115,11 +29696,11 @@ setShowCamera(true);
                         )}
                         <View style={{
                           position: 'absolute', bottom: -2, right: -2, width: 22, height: 22, borderRadius: 11,
-                            backgroundColor: activity.type === 'like' ? '#FE2C55' : activity.type === 'comment' ? '#0095f6' : activity.type === 'share' ? '#25D366' : activity.type === 'save' ? '#f59e0b' : isMessageActivity ? '#f4511e' : '#8b5cf6',
+                            backgroundColor: activity.type === 'like' ? '#FE2C55' : activity.type === 'comment' ? '#0095f6' : activity.type === 'share' ? '#25D366' : activity.type === 'save' ? '#f59e0b' : isVerificationActivity ? '#0095f6' : isMessageActivity ? '#f4511e' : '#8b5cf6',
                           alignItems: 'center', justifyContent: 'center', borderWidth: 1.5, borderColor: '#000'
                         }}>
                           <Ionicons
-                             name={activity.type === 'like' ? 'heart' : activity.type === 'comment' ? 'chatbubble' : activity.type === 'share' ? 'share-social' : activity.type === 'save' ? 'bookmark' : isMessageActivity ? 'chatbubble-ellipses' : 'person-add'}
+                             name={activity.type === 'like' ? 'heart' : activity.type === 'comment' ? 'chatbubble' : activity.type === 'share' ? 'share-social' : activity.type === 'save' ? 'bookmark' : isVerificationActivity ? 'checkmark-circle' : isMessageActivity ? 'chatbubble-ellipses' : 'person-add'}
                             size={11} color="#fff"
                           />
                         </View>
@@ -29153,19 +29734,30 @@ setShowCamera(true);
                             <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', flexShrink: 1 }} numberOfLines={1}>{activity.userId}</Text>
                             {isCreatorVerified(activity) && <VerifiedBadge size={14} />}
                           </TouchableOpacity>
-                          <Text style={{ color: '#aaa', fontSize: 13, marginTop: 2 }}>
-                            {activity.type === 'comment'
-                              ? `commented: ${activity.comment || activity.message || 'commented on your reel'}`
-                              : activity.type === 'share'
-                                ? 'shared your reel'
-                                : activity.type === 'save'
-                                  ? 'saved your reel'
-                                  : isMessageActivity
-                                    ? activity.message
-                                      ? `${activity.title ? `${activity.title}: ` : ''}${activity.message}`
-                                      : activity.title || 'sent you a message'
-                                    : 'started following you'}
-                          </Text>
+                          {isVerificationActivity ? (
+                            <TouchableOpacity activeOpacity={0.8} onPress={openActivityProfile} style={{ marginTop: 2 }}>
+                              <Text style={{ color: '#0095f6', fontSize: 13, fontWeight: '700' }}>
+                                {activity.title || 'Account Verified (Blue Tick)'}
+                              </Text>
+                              <Text style={{ color: '#fff', fontSize: 13, marginTop: 2, lineHeight: 18 }}>
+                                {activity.message || 'Badhaai ho! Aapka account Masti Video Official dwara verify ho gaya hai aur aapko Blue Tick (Verified Badge) mil gaya hai. 🎉'}
+                              </Text>
+                            </TouchableOpacity>
+                          ) : (
+                            <Text style={{ color: '#aaa', fontSize: 13, marginTop: 2 }}>
+                              {activity.type === 'comment'
+                                ? `commented: ${activity.comment || activity.message || 'commented on your reel'}`
+                                : activity.type === 'share'
+                                  ? 'shared your reel'
+                                  : activity.type === 'save'
+                                    ? 'saved your reel'
+                                    : isMessageActivity
+                                      ? activity.message
+                                        ? `${activity.title ? `${activity.title}: ` : ''}${activity.message}`
+                                        : activity.title || 'sent you a message'
+                                      : 'started following you'}
+                            </Text>
+                          )}
                         </>
                       )}
                     </View>
@@ -29187,6 +29779,13 @@ setShowCamera(true);
                           <View style={{ width: 50, height: 64, borderRadius: 4, backgroundColor: '#222', marginLeft: 10, alignItems: 'center', justifyContent: 'center' }}>
                             <Ionicons name="videocam" size={20} color="#555" />
                           </View>
+                        )}
+                      </TouchableOpacity>
+                    ) : isVerificationActivity ? (
+                      <TouchableOpacity activeOpacity={0.8} onPress={openActivityProfile} style={{ alignItems: 'flex-end', marginLeft: 10 }}>
+                        <Ionicons name="shield-checkmark" size={20} color="#0095f6" />
+                        {Boolean(activity.time) && (
+                          <Text style={{ color: '#666', fontSize: 11, marginTop: 4 }}>{activity.time}</Text>
                         )}
                       </TouchableOpacity>
                     ) : (
@@ -29245,7 +29844,15 @@ setShowCamera(true);
 
     // ✅ Har user ka apna data — own profile vs dusre ka profile alag
     const currentEmail = appAuth.currentUser?.email?.trim().toLowerCase();
+    const currentUid = appAuth.currentUser?.uid || '';
+    const isSignedInMasterAdmin = isMasterCreatorAdminIdentity(
+      currentUid,
+      currentEmail,
+      mastiBaseUserId,
+      userId,
+    );
     const isOwnProfile = !selectedUser
+      || (isSignedInMasterAdmin && isMasterCreatorAdminRecord(selectedUser))
       || (userId && (
         normalizedIdentity(selectedUser.user) === normalizedIdentity(userId) ||
         normalizedIdentity(selectedUser.userId) === normalizedIdentity(userId) ||
@@ -29259,35 +29866,32 @@ setShowCamera(true);
 
     // Own profile → global state se (latest DP, name, bio, social links)
     // Dusre ka profile → unke video object se
-    const currentUid = appAuth.currentUser?.uid || '';
-    const isOwnMasterAdmin =
-      isOwnProfile &&
-      isMasterCreatorAdminIdentity(currentUid, currentEmail, mastiBaseUserId, userId);
+    const isOwnMasterAdmin = isOwnProfile && isSignedInMasterAdmin;
+    const ownAdminPerm = isOwnMasterAdmin ? readMasterAdminPermanentProfile() : null;
     const displayName = isOwnMasterAdmin
       ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
       : cleanDisplayName(name);
     const displayHandle = isOwnMasterAdmin
       ? MASTER_CREATOR_ADMIN_HANDLE
       : profileHandleForDisplay(userId);
-    const goldenProfileImage = (profileImage && !/dicebear|bottts|robohash/i.test(profileImage))
-      ? profileImage
-      : (() => {
-          try {
-            const perAcc = currentUid ? localStorage.getItem(`@masti_profile_dp_${currentUid}`) : null;
-            if (perAcc && !/dicebear|bottts|robohash/i.test(perAcc)) return perAcc;
-            const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
-            if (!currentUid || !lastDpUid || lastDpUid === currentUid) {
-              const s = localStorage.getItem('@masti_saved_profile_dp');
-              if (s && !/dicebear|bottts|robohash/i.test(s)) return s;
+    const goldenProfileImage = isOwnMasterAdmin
+      ? (ownAdminPerm?.hasCustomDp ? (ownAdminPerm.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP) : MASTER_CREATOR_ADMIN_DEFAULT_DP)
+      : (profileImage && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(profileImage))
+        ? profileImage
+        : (() => {
+            try {
+              const perAcc = currentUid ? localStorage.getItem(`@masti_profile_dp_${currentUid}`) : null;
+              if (perAcc && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(perAcc)) return perAcc;
+              const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+              if (!currentUid || !lastDpUid || lastDpUid === currentUid) {
+                const s = localStorage.getItem('@masti_saved_profile_dp');
+                if (s && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(s)) return s;
+              }
+              return '';
+            } catch {
+              return '';
             }
-            return isOwnMasterAdmin
-              ? (readMasterAdminPermanentProfile().profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP)
-              : '';
-          } catch {
-            return isOwnMasterAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '';
-          }
-        })();
-    const ownAdminPerm = isOwnMasterAdmin ? readMasterAdminPermanentProfile() : null;
+          })();
     const ownProfileData = {
       user: displayHandle,
       name: displayName,
@@ -29323,20 +29927,22 @@ setShowCamera(true);
     );
     const selectedProfileAvatar = isOwnProfile
       ? goldenProfileImage
-      : [
-          currentProfileUser?.profileImage,
-          currentProfileUser?.avatarUrl,
-          currentProfileUser?.profile?.profileImage,
-          currentProfileUser?.profile?.avatarUrl,
-          selectedVideoProfile?.profileImage,
-          selectedVideoProfile?.avatarUrl,
-          selectedVideoProfile?.profile?.avatarUrl,
-          selectedVideoProfile?.profile?.profileImage,
-        ]
-          .map(normalizeMastiAvatarUrl)
-          .find(Boolean) ||
-        cachedSelectedProfileAvatar ||
-        (isSelectedMasterAdmin ? selectedAdminPerm?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP : '');
+      : isSelectedMasterAdmin
+        ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+        : ([
+            currentProfileUser?.profileImage,
+            currentProfileUser?.avatarUrl,
+            currentProfileUser?.profile?.profileImage,
+            currentProfileUser?.profile?.avatarUrl,
+            selectedVideoProfile?.profileImage,
+            selectedVideoProfile?.avatarUrl,
+            selectedVideoProfile?.profile?.avatarUrl,
+            selectedVideoProfile?.profile?.profileImage,
+          ]
+            .map(normalizeMastiAvatarUrl)
+            .find(Boolean) ||
+          cachedSelectedProfileAvatar ||
+          '');
     const displayUser = isOwnProfile
       ? { ...(videos.find(v => v.user === displayHandle || v.user === userId) || {}), ...ownProfileData, profileImage: goldenProfileImage, avatarUrl: goldenProfileImage }
       : {
@@ -29392,7 +29998,8 @@ setShowCamera(true);
       isOwnProfile && (
         video.accountId === appAuth.currentUser?.uid ||
         video.accountId === currentEmail ||
-        (video.backendUserId != null && String(video.backendUserId) === String(mastiBaseUserId))
+        (video.backendUserId != null && String(video.backendUserId) === String(mastiBaseUserId)) ||
+        (isOwnMasterAdmin && isMasterCreatorAdminRecord(video))
       );
     const ownKnownHandleKeys = isOwnProfile
       ? new Set(knownHandlesRef.current.map(normalizedIdentity).filter(Boolean))
@@ -29403,6 +30010,7 @@ setShowCamera(true);
         .map(normalizedIdentity);
       return (
         isCurrentAccountVideo(video) ||
+        (isSelectedMasterAdmin && isMasterCreatorAdminRecord(video)) ||
         handles.includes(profileHandleKey) ||
         Boolean(ownKnownHandleKeys && handles.some((h) => ownKnownHandleKeys.has(h)))
       );
@@ -29787,7 +30395,7 @@ setShowCamera(true);
               <TouchableOpacity
                 onPress={() => {
                   setShowProfileDrawer(false);
-                  Alert.alert("Share Profile", "Coming soon");
+                  void shareProfile(displayUser);
                 }}
                 style={{
                   flexDirection: 'row',
@@ -29885,6 +30493,7 @@ setShowCamera(true);
                   <Image
                     source={{ uri: displayUser.profileImage }}
                     style={{ width: 46, height: 46, borderRadius: 23, marginRight: 12 }}
+                    resizeMode="cover"
                   />
                 ) : (
                   <View style={{
@@ -29909,6 +30518,67 @@ setShowCamera(true);
                   </View>
                 </View>
               </View>
+
+              {(() => {
+                const isViewerMasterAdmin = isMasterCreatorAdminIdentity(
+                  currentAuthUid,
+                  currentAuthEmail,
+                  mastiBaseUserId,
+                );
+                const isTargetVerified = isCreatorVerified(displayUser);
+                if (!isViewerMasterAdmin || isMasterCreatorAdminRecord(displayUser)) return null;
+
+                return (
+                  <TouchableOpacity
+                    onPress={() => {
+                      setShowProfileOptionsMenu(false);
+                      setTimeout(() => {
+                        void handleAdminToggleVerification(displayUser);
+                      }, 200);
+                    }}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      paddingHorizontal: 20,
+                      paddingVertical: 16,
+                      borderBottomWidth: 0.5,
+                      borderBottomColor: '#2c2c2e',
+                    }}
+                    activeOpacity={0.7}
+                  >
+                    <View style={{
+                      width: 36,
+                      height: 36,
+                      borderRadius: 18,
+                      backgroundColor: isTargetVerified ? '#3a1c1c' : '#0c2d48',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      marginRight: 14,
+                    }}>
+                      <Ionicons
+                        name={isTargetVerified ? 'close-circle-outline' : 'checkmark-circle'}
+                        size={20}
+                        color={isTargetVerified ? '#ff6b6b' : '#0095f6'}
+                      />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={{
+                        color: isTargetVerified ? '#ff6b6b' : '#0095f6',
+                        fontSize: 16,
+                        fontWeight: '700',
+                      }}>
+                        {isTargetVerified ? 'Remove Blue Tick' : 'Give Blue Tick (Verify User)'}
+                      </Text>
+                      <Text style={{ color: '#8e8e93', fontSize: 12, marginTop: 2 }}>
+                        {isTargetVerified
+                          ? 'User ka verified badge hata dein'
+                          : 'User ko Blue Tick den aur inbox me badhaai sandesh bhejein'}
+                      </Text>
+                    </View>
+                    <Ionicons name="chevron-forward" size={18} color="#48484a" />
+                  </TouchableOpacity>
+                );
+              })()}
 
               <TouchableOpacity
                 onPress={() => {
@@ -30198,7 +30868,7 @@ setShowCamera(true);
                   style={styles.avatarContainer}
                 >
                   {displayUser?.profileImage
-                    ? <Image source={{ uri: displayUser.profileImage }} style={styles.avatar} />
+                    ? <Image source={{ uri: displayUser.profileImage }} style={styles.avatar} resizeMode="cover" />
                     : <View style={[styles.avatar, { backgroundColor: '#222', alignItems: 'center', justifyContent: 'center' }]}>
                         <Ionicons name="person" size={40} color="#888" />
                       </View>
@@ -30253,7 +30923,7 @@ setShowCamera(true);
                 </View>
                 
                 <View style={styles.buttonGroupRow}>
-                  {selectedUser? (
+                  {!isOwnProfile && selectedUser ? (
                     <>
                       <TouchableOpacity 
                         style={{ backgroundColor: isUserFollowing(selectedUser) ? '#222' : '#1877F2', paddingVertical: 10, borderRadius: 8, marginHorizontal: 22, flex: 1, alignItems: "center", justifyContent: "center", flexDirection: 'row' }} 
@@ -30294,7 +30964,7 @@ setShowCamera(true);
                       >
                         <Text style={{ fontWeight: "bold", fontSize: 15, color: "#fff" }}>Edit profile</Text>
                       </TouchableOpacity>
-                      <TouchableOpacity style={styles.grayButton} onPress={() => Alert.alert("Share Profile", "Coming soon")}>
+                      <TouchableOpacity style={styles.grayButton} onPress={() => void shareProfile(displayUser)}>
                         <Text style={{ fontWeight: "bold", fontSize: 15, color: "#fff" }}>Share Profile</Text>
                       </TouchableOpacity>
                     </>
@@ -30608,9 +31278,10 @@ setShowCamera(true);
     !isProfilePlayback &&
     !showCamera &&
     !activeTab &&
-    isFeedInitialLoading &&
-    (forYouPlaybackVideos.length === 0 ||
-      (activeFeedVideoState === 'loading' && feedConnectivity !== 'offline'));
+    feedConnectivity !== 'offline' &&
+    (!isLiveFeedLoaded ||
+      forYouPlaybackVideos.length === 0 ||
+      (isFeedInitialLoading && activeFeedVideoState === 'loading'));
   const showFeedProgress =
     !showFeedLoadingPlaceholder &&
     !activeFeedItem?.isSponsoredAd &&
@@ -31131,6 +31802,26 @@ setShowCamera(true);
         <PullToRefreshIndicator phase={homePTR.phase} progress={homePTR.progress} top={Math.max(68, insets.top + 56)} />
         {showFeedLoadingPlaceholder && !activeFeedVideoId && (
           <FeedLoadingPlaceholder />
+        )}
+        {!activeFeedVideoId && !activeTab && !isProfilePlayback && !showCamera && feedConnectivity === 'offline' && (
+          <View style={styles.feedNetworkState} pointerEvents="auto">
+            <Ionicons name="wifi-outline" size={62} color="#777" />
+            <Text style={styles.feedNetworkTitle}>Network error</Text>
+            <Text style={styles.feedNetworkMessage}>
+              No internet connection. Connect to the internet and try again.
+            </Text>
+            <TouchableOpacity
+              style={styles.feedNetworkRefresh}
+              onPress={() => {
+                feedConnectivityRef.current = 'online';
+                setFeedConnectivity('online');
+                void refetchBackendVideos();
+              }}
+              activeOpacity={0.8}
+            >
+              <Text style={styles.feedNetworkRefreshText}>Refresh</Text>
+            </TouchableOpacity>
+          </View>
         )}
         {showFeedLoadingPlaceholder && (
           <View

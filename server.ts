@@ -122,6 +122,7 @@ interface DirectoryUserRecord {
   mastiBaseUserId?: string;
   aliases: string[];
   isVerified?: boolean;
+  verificationAwardedAt?: string;
   lastSeenAt: string;
 }
 
@@ -337,6 +338,28 @@ const normalizeId = (id: string | undefined): string => {
   return String(id ?? '').trim().replace(/^@+/, '').toLowerCase();
 };
 
+const ADMIN_MASTIBASE_ID = 'usr_rajkali_owner';
+const ADMIN_HANDLE = 'mastivideoofficial';
+const ADMIN_DISPLAY_NAME = 'Masti Video Official';
+const ADMIN_EMAIL = 'rajkalikumar8789@gmail.com';
+const ADMIN_FIREBASE_UID = 'EBihDXVKsUZ4WKHVrBi1ZGhPvCE2';
+const ADMIN_AVATAR = '/assets/aistudio/20261119_221650_1383c3ea.png';
+
+function isAdminIdentity(identifier: unknown): boolean {
+  const norm = normalizeId(String(identifier ?? ''));
+  if (!norm) return false;
+  return (
+    norm === 'usr_rajkali_owner' ||
+    norm === 'rajkalikumar8789@gmail.com' ||
+    norm === 'ebihdxvksuz4wkhvrbi1zghpvce2' ||
+    norm === 'mastivideoofficial' ||
+    norm === 'rajkalikumar8789' ||
+    norm === 'rajkalikumar' ||
+    norm === 'raj kali kumar' ||
+    norm === 'masti video official'
+  );
+}
+
 const PLACEHOLDER_USER_KEYS = new Set([
   '',
   'guest',
@@ -469,23 +492,50 @@ const upsertDirectoryUser = (input: {
       : (prev?.name && !PLACEHOLDER_USER_KEYS.has(prev.name.toLowerCase()) ? prev.name : cleanUserId);
 
   const mergedAliases = Array.from(new Set([...(prev?.aliases || []), ...realAliases]));
+  const isAdminRecord =
+    isAdminIdentity(key) ||
+    isAdminIdentity(input.email) ||
+    mergedAliases.some((a) => isAdminIdentity(a));
   const next: DirectoryUserRecord = {
     primaryId: prev?.primaryId || key,
-    userId: !PLACEHOLDER_USER_KEYS.has(cleanUserId.replace(/^@+/, '').toLowerCase())
-      ? cleanUserId
-      : (prev?.userId || key),
-    name: cleanName,
-    avatar: String(input.avatar || prev?.avatar || '').trim(),
-    email: input.email ? String(input.email).trim().toLowerCase() : prev?.email,
+    userId: isAdminRecord
+      ? `@${ADMIN_HANDLE}`
+      : (!PLACEHOLDER_USER_KEYS.has(cleanUserId.replace(/^@+/, '').toLowerCase())
+          ? cleanUserId
+          : (prev?.userId || key)),
+    name: isAdminRecord ? ADMIN_DISPLAY_NAME : cleanName,
+    avatar: isAdminRecord ? ADMIN_AVATAR : String(input.avatar || prev?.avatar || '').trim(),
+    email: isAdminRecord ? ADMIN_EMAIL : (input.email ? String(input.email).trim().toLowerCase() : prev?.email),
     authUid: input.authUid ? String(input.authUid).trim() : prev?.authUid,
-    mastiBaseUserId: input.mastiBaseUserId ? String(input.mastiBaseUserId).trim() : prev?.mastiBaseUserId,
-    aliases: mergedAliases,
-    isVerified: input.isVerified !== undefined ? Boolean(input.isVerified) : prev?.isVerified,
+    mastiBaseUserId: isAdminRecord
+      ? ADMIN_MASTIBASE_ID
+      : (input.mastiBaseUserId ? String(input.mastiBaseUserId).trim() : prev?.mastiBaseUserId),
+    aliases: isAdminRecord
+      ? Array.from(new Set([...mergedAliases, ADMIN_MASTIBASE_ID, ADMIN_HANDLE, ADMIN_EMAIL]))
+      : mergedAliases,
+    isVerified: isAdminRecord
+      ? true
+      : (input.isVerified !== undefined ? Boolean(input.isVerified) : prev?.isVerified),
+    verificationAwardedAt: prev?.verificationAwardedAt,
     lastSeenAt: new Date().toISOString(),
   };
 
+  const isNewlyVerified = input.isVerified === true && prev?.isVerified !== true;
+  if (input.isVerified === false) {
+    delete next.verificationAwardedAt;
+  }
+
   usersDirectory[key] = next;
   saveUsersDirectory(usersDirectory);
+
+  if (isNewlyVerified) {
+    try {
+      sendAdminVerificationAward(next);
+    } catch (err) {
+      console.warn('[Server] Failed to trigger sendAdminVerificationAward:', err);
+    }
+  }
+
   return next;
 };
 
@@ -912,8 +962,28 @@ app.get('/api/chat/messages', (req: Request, res: Response) => {
   );
   const mapped = filteredCombined.map((m) => {
     const sKeys = expandChatAliases([m.senderId, ...(m.senderAliases || [])]);
+    const isAdminSender =
+      isAdminIdentity(m.senderId) ||
+      isAdminIdentity(m.senderName) ||
+      sKeys.some((k) => isAdminIdentity(k));
+    const isAdminRecipient =
+      isAdminIdentity(m.recipientId) ||
+      isAdminIdentity(m.recipientName) ||
+      (Array.isArray(m.recipientAliases) && m.recipientAliases.some((a) => isAdminIdentity(a)));
     return {
       ...m,
+      ...(isAdminSender
+        ? {
+            senderName: ADMIN_DISPLAY_NAME,
+            senderAvatar: ADMIN_AVATAR,
+          }
+        : {}),
+      ...(isAdminRecipient
+        ? {
+            recipientName: ADMIN_DISPLAY_NAME,
+            recipientAvatar: ADMIN_AVATAR,
+          }
+        : {}),
       isMine: mySet.size > 0 ? sKeys.some((k) => mySet.has(k)) : false,
     };
   });
@@ -1217,11 +1287,23 @@ app.get('/api/chat/conversations', (req: Request, res: Response) => {
     const lastMessageIsMine =
       latestSenderAliases.length > 0 && latestSenderAliases.some((k) => mySet.has(k));
 
-    const bestName =
-      (peerDetails.name && !PLACEHOLDER_USER_KEYS.has(peerDetails.name.toLowerCase()) ? peerDetails.name : '') ||
-      dirUser?.name ||
-      peerId;
-    const bestAvatar = peerDetails.avatar || dirUser?.avatar || '';
+    const isAdminPeer =
+      isAdminIdentity(peerId) ||
+      isAdminIdentity(dirUser?.primaryId) ||
+      isAdminIdentity(dirUser?.userId) ||
+      isAdminIdentity(dirUser?.email) ||
+      isAdminIdentity(peerDetails?.name) ||
+      mergedPeerAliases.some((a) => isAdminIdentity(a));
+    const bestName = isAdminPeer
+      ? ADMIN_DISPLAY_NAME
+      : (peerDetails.name && !PLACEHOLDER_USER_KEYS.has(peerDetails.name.toLowerCase()) ? peerDetails.name : '') ||
+        dirUser?.name ||
+        peerId;
+    const bestAvatar = isAdminPeer ? ADMIN_AVATAR : (peerDetails.avatar || dirUser?.avatar || '');
+    const resolvedPeerUserId = isAdminPeer
+      ? `@${ADMIN_HANDLE}`
+      : (dirUser?.userId || peerDetails.userId || peerId);
+    const resolvedPeerEmail = isAdminPeer ? ADMIN_EMAIL : dirUser?.email;
     const isOnline = isAliasOnline(mergedPeerAliases);
 
     const candidateKeys = new Set([canonicalPeerKey, peerId, ...mergedPeerAliases]);
@@ -1247,8 +1329,8 @@ app.get('/api/chat/conversations', (req: Request, res: Response) => {
         peerId: canonicalPeerKey,
         peerName: bestName,
         peerAvatar: bestAvatar,
-        peerUserId: dirUser?.userId || peerDetails.userId || peerId,
-        peerEmail: dirUser?.email,
+        peerUserId: resolvedPeerUserId,
+        peerEmail: resolvedPeerEmail,
         peerAuthId: dirUser?.authUid,
         peerAliases: mergedPeerAliases,
         isOnline,
@@ -1276,14 +1358,15 @@ app.get('/api/chat/conversations', (req: Request, res: Response) => {
         conversationId: keepNew ? conv.conversationId : prev.conversationId,
         conversationIds: unionConvIds,
         peerId: prev.peerId || canonicalPeerKey,
-        peerName:
-          (keepNew && bestName && bestName !== peerId ? bestName : '') ||
-          (prev.peerName && prev.peerName !== prev.peerId ? prev.peerName : '') ||
-          bestName ||
-          prev.peerName,
-        peerAvatar: prev.peerAvatar || bestAvatar,
-        peerUserId: prev.peerUserId || dirUser?.userId || peerDetails.userId,
-        peerEmail: prev.peerEmail || dirUser?.email,
+        peerName: isAdminPeer
+          ? ADMIN_DISPLAY_NAME
+          : (keepNew && bestName && bestName !== peerId ? bestName : '') ||
+            (prev.peerName && prev.peerName !== prev.peerId ? prev.peerName : '') ||
+            bestName ||
+            prev.peerName,
+        peerAvatar: isAdminPeer ? ADMIN_AVATAR : (prev.peerAvatar || bestAvatar),
+        peerUserId: isAdminPeer ? `@${ADMIN_HANDLE}` : (prev.peerUserId || resolvedPeerUserId),
+        peerEmail: isAdminPeer ? ADMIN_EMAIL : (prev.peerEmail || resolvedPeerEmail),
         peerAuthId: prev.peerAuthId || dirUser?.authUid,
         peerAliases: unionAliases,
         isOnline: Boolean(prev.isOnline || isOnline),
@@ -1734,7 +1817,25 @@ app.get('/api/notifications', (req: Request, res: Response) => {
       const isSelf = senderKeys.some((s) => querySet.has(s));
       return !isSelf;
     }),
-  );
+  ).map((n) => {
+    const isAdminSender =
+      isAdminIdentity(n.senderId) ||
+      isAdminIdentity(n.fromUserId) ||
+      isAdminIdentity(n.senderName) ||
+      isAdminIdentity(n.fromUserName) ||
+      (Array.isArray(n.senderAliases) && n.senderAliases.some((a) => isAdminIdentity(a)));
+    if (!isAdminSender) return n;
+    return {
+      ...n,
+      senderName: ADMIN_DISPLAY_NAME,
+      fromUserName: ADMIN_DISPLAY_NAME,
+      fromUserId: `@${ADMIN_HANDLE}`,
+      senderAvatar: ADMIN_AVATAR,
+      fromProfilePic: ADMIN_AVATAR,
+      avatar: ADMIN_AVATAR,
+      profilePic: ADMIN_AVATAR,
+    };
+  });
 
   return res.json({ success: true, notifications: matching });
 });
@@ -1871,6 +1972,128 @@ app.post('/api/notifications', (req: Request, res: Response) => {
 
   return res.json({ success: true, notification: record });
 });
+
+function sendAdminVerificationAward(userRecord: DirectoryUserRecord): void {
+  if (!userRecord || userRecord.verificationAwardedAt) return;
+  const targetId = userRecord.primaryId || userRecord.userId;
+  if (!targetId || isAdminIdentity(targetId) || isAdminIdentity(userRecord.email)) return;
+
+  const targetAliases = Array.from(
+    new Set(
+      [targetId, userRecord.userId, userRecord.email, userRecord.mastiBaseUserId, ...(userRecord.aliases || [])]
+        .map(normalizeId)
+        .filter(Boolean),
+    ),
+  );
+  if (targetAliases.length === 0) return;
+
+  const chatText =
+    'Badhaai ho! 🎉 Aapka account Masti Video Official dwara verify kar diya gaya hai aur aapko Blue Tick (Verified Badge) de diya gaya hai. Ab aap ek verified Masti creator hain! 🇮🇳✨';
+  const notifTitle = 'Account Verified (Blue Tick)';
+  const notifMsg =
+    'Badhaai ho! Aapka account Masti Video Official dwara verify ho gaya hai aur aapko Blue Tick (Verified Badge) mil gaya hai. 🎉';
+
+  // 1. Send official direct chat message
+  try {
+    const convId = [ADMIN_MASTIBASE_ID, normalizeId(targetId)].sort().join('__');
+    processChatMessageSend({
+      conversationId: convId,
+      senderId: ADMIN_MASTIBASE_ID,
+      senderAliases: [ADMIN_MASTIBASE_ID, ADMIN_HANDLE, ADMIN_EMAIL, ADMIN_FIREBASE_UID],
+      senderName: ADMIN_DISPLAY_NAME,
+      senderAvatar: ADMIN_AVATAR,
+      recipientId: normalizeId(targetId),
+      recipientAliases: targetAliases,
+      recipientName: userRecord.name || targetId,
+      recipientAvatar: userRecord.avatar || '',
+      text: chatText,
+      clientId: `verified_award_${normalizeId(targetId)}`,
+    });
+  } catch (err) {
+    console.warn('[Server] Error sending verification chat:', err);
+  }
+
+  // 2. Add Activity notification and broadcast
+  try {
+    const notifId = `notif_verify_${normalizeId(targetId)}`;
+    const record: StoredNotificationRecord = {
+      notificationId: notifId,
+      id: notifId,
+      recipientId: normalizeId(targetId),
+      recipientAliases: targetAliases,
+      senderId: ADMIN_MASTIBASE_ID,
+      senderAliases: [ADMIN_MASTIBASE_ID, ADMIN_HANDLE, ADMIN_EMAIL, ADMIN_FIREBASE_UID],
+      senderName: ADMIN_DISPLAY_NAME,
+      senderAvatar: ADMIN_AVATAR,
+      fromUserId: `@${ADMIN_HANDLE}`,
+      fromUserName: ADMIN_DISPLAY_NAME,
+      fromProfilePic: ADMIN_AVATAR,
+      avatar: ADMIN_AVATAR,
+      profilePic: ADMIN_AVATAR,
+      type: 'verification',
+      title: notifTitle,
+      message: notifMsg,
+      isRead: false,
+      read: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    notificationsStore.unshift(record);
+    if (notificationsStore.length > 1000) {
+      notificationsStore = notificationsStore.slice(0, 1000);
+    }
+    saveNotificationsStore(notificationsStore);
+
+    // Push via SSE
+    const notifiedSockets = new Set<Response>();
+    targetAliases.forEach((alias) => {
+      const clients = sseListeners.get(alias);
+      if (!clients) return;
+      clients.forEach((clientRes) => {
+        if (notifiedSockets.has(clientRes)) return;
+        notifiedSockets.add(clientRes);
+        try {
+          clientRes.write(`data: ${JSON.stringify({ type: 'new_notification', notification: record })}\n\n`);
+        } catch {
+          clients.delete(clientRes);
+        }
+      });
+    });
+  } catch (err) {
+    console.warn('[Server] Error creating verification notification:', err);
+  }
+
+  userRecord.verificationAwardedAt = new Date().toISOString();
+  saveUsersDirectory(usersDirectory);
+}
+
+// POST /api/admin/verify-user — Give or remove Blue Tick by Masti Video Official Admin
+app.post('/api/admin/verify-user', (req: Request, res: Response) => {
+  const { targetUserId, targetAliases = [], isVerified, adminId, adminEmail } = req.body || {};
+  const isRequesterAdmin = isAdminIdentity(adminId) || isAdminIdentity(adminEmail);
+  if (!isRequesterAdmin) {
+    return res.status(403).json({ success: false, error: 'Unauthorized: Only Masti Video Official Admin can assign verification.' });
+  }
+
+  const cleanTarget = String(targetUserId || '').trim();
+  if (!cleanTarget) {
+    return res.status(400).json({ success: false, error: 'targetUserId is required.' });
+  }
+
+  const rec = upsertDirectoryUser({
+    primaryId: cleanTarget,
+    userId: cleanTarget,
+    aliases: Array.isArray(targetAliases) ? targetAliases : [cleanTarget],
+    isVerified: Boolean(isVerified),
+  });
+
+  return res.json({
+    success: true,
+    isVerified: Boolean(isVerified),
+    user: rec,
+  });
+});
+
 
 app.post('/api/notifications/read', (req: Request, res: Response) => {
   const { aliases, notificationIds } = req.body || {};
@@ -3694,6 +3917,79 @@ app.get('/api/music/search', async (req: Request, res: Response) => {
     console.error('[Music Search] Server Error:', err);
     return res.json({ success: false, results: [] });
   }
+});
+
+app.get('/privacy-policy', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy - Masti Video</title>
+  <style>
+    body { background:#0a0a0c; color:#f4f4f5; font-family:system-ui,-apple-system,sans-serif; max-width:760px; margin:0 auto; padding:28px 20px 64px; line-height:1.65; }
+    h1 { font-size:26px; margin-bottom:6px; color:#fff; }
+    h2 { font-size:18px; margin-top:26px; color:#fff; }
+    p, li { color:#d4d4d8; font-size:14.5px; }
+    .muted { color:#a1a1aa; font-size:13px; margin-bottom:24px; }
+    a { color:#38bdf8; }
+  </style>
+</head>
+<body>
+  <h1>Privacy Policy</h1>
+  <p class="muted">Effective Date: November 2026 &middot; App: Masti Video (com.mastivideo.app)</p>
+  <p>Masti Video ("we", "our", "us") respects your privacy and is committed to protecting your personal information. This Privacy Policy explains how we collect, use, store, and delete data when you use the Masti Video mobile application and web service.</p>
+  <h2>1. Information We Collect</h2>
+  <ul>
+    <li><strong>Account Information:</strong> Email address, phone number (for OTP sign-in), Firebase UID, display name, username/handle, bio, social links, and profile photo.</li>
+    <li><strong>User-Generated Content:</strong> Short videos, captions, comments, likes, follows, bookmarks, and direct chat messages you create or share.</li>
+    <li><strong>Device &amp; Permissions:</strong> Camera and Microphone (only when recording videos or voice/video calls), Photos &amp; Videos library access (when uploading media or saving downloads), and Notification permission (for likes, comments, follows, and messages).</li>
+    <li><strong>Advertising:</strong> Google AdMob may collect advertising identifiers and diagnostic signals on Android to serve and measure ads in accordance with Google Play and AdMob policies.</li>
+  </ul>
+  <h2>2. How We Use Information</h2>
+  <p>We use your information strictly to authenticate your account, deliver short-video feeds, enable creator profiles, process support tickets, enforce safety moderation (block/report), and display ads.</p>
+  <h2>3. Safety, Reporting &amp; Moderation</h2>
+  <p>Users can report objectionable videos, profiles, or messages and block abusive accounts directly inside the app. Blocked accounts are immediately hidden from your feed and chats.</p>
+  <h2>4. Account &amp; Data Deletion</h2>
+  <p>You can permanently delete your account directly inside the app under <strong>Settings &rarr; Delete Account</strong>. Upon confirmation, your authentication credentials and local session data are removed immediately.</p>
+  <h2>5. Contact Us</h2>
+  <p>For privacy inquiries or data removal requests, contact our support team inside the app via <strong>Settings &rarr; Help &amp; Support &rarr; Chat with Support</strong> or email <strong>rajkalikumar8789@gmail.com</strong>.</p>
+</body>
+</html>`);
+});
+
+app.get('/terms', (_req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Terms of Service - Masti Video</title>
+  <style>
+    body { background:#0a0a0c; color:#f4f4f5; font-family:system-ui,-apple-system,sans-serif; max-width:760px; margin:0 auto; padding:28px 20px 64px; line-height:1.65; }
+    h1 { font-size:26px; margin-bottom:6px; color:#fff; }
+    h2 { font-size:18px; margin-top:26px; color:#fff; }
+    p, li { color:#d4d4d8; font-size:14.5px; }
+    .muted { color:#a1a1aa; font-size:13px; margin-bottom:24px; }
+  </style>
+</head>
+<body>
+  <h1>Terms of Service</h1>
+  <p class="muted">Effective Date: November 2026 &middot; Masti Video (com.mastivideo.app)</p>
+  <p>By accessing or using Masti Video, you agree to be bound by these Terms of Service.</p>
+  <h2>1. Community Guidelines &amp; Acceptable Use</h2>
+  <ul>
+    <li>We maintain <strong>zero tolerance</strong> for objectionable content, hate speech, harassment, sexually explicit content, child exploitation, violence, spam, or illegal activities.</li>
+    <li>You may only upload videos, audio, and images for which you own the rights or have permission to share.</li>
+  </ul>
+  <h2>2. Reporting &amp; Enforcement</h2>
+  <p>Users may report violating videos, profiles, or chats and block other users at any time. Masti Video reserves the right to remove violating content, revoke verification badges, or suspend accounts that breach these terms.</p>
+  <h2>3. Account Termination</h2>
+  <p>You may delete your account at any time from <strong>Settings &rarr; Delete Account</strong>.</p>
+</body>
+</html>`);
 });
 
 app.get('/manifest.json', (_req: Request, res: Response) => {

@@ -27,6 +27,12 @@
 
 import { db, collection, doc, setDoc, getDocs, updateDoc, deleteDoc } from './localStore';
 import {
+  MASTER_CREATOR_ADMIN_DEFAULT_DP,
+  MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+  MASTER_CREATOR_ADMIN_EMAIL,
+  MASTER_CREATOR_ADMIN_FIREBASE_UID,
+  MASTER_CREATOR_ADMIN_HANDLE,
+  MASTER_CREATOR_ADMIN_MASTIBASE_ID,
   deleteMastiBaseNotifications,
   getCachedMastiBaseAliases,
   getLocalDismissedNotificationIds,
@@ -34,6 +40,7 @@ import {
   getLocalReadNotificationIds,
   getMastiBaseNotifications,
   isMastiBaseNotificationDismissed,
+  isMasterCreatorAdminIdentity,
   markLocalDismissedNotificationIds,
   markLocalDismissedNotificationSignatures,
   markLocalReadNotificationIds,
@@ -56,7 +63,7 @@ export interface AppNotification {
   fromProfilePic: string;
   avatar: string;
   profilePic: string;
-  type: 'like' | 'follow' | 'comment' | 'share' | 'save';
+  type: 'like' | 'follow' | 'comment' | 'share' | 'save' | 'verification' | string;
   videoId?: string;
   videoThumbnail?: string;
   createdAt: string;
@@ -502,7 +509,7 @@ export const createIsolatedNotification = async (params: {
   senderAliases?: string[];
   senderName: string;
   senderAvatar?: string;
-  type: 'like' | 'follow' | 'comment' | 'share' | 'save';
+  type: 'like' | 'follow' | 'comment' | 'share' | 'save' | 'verification' | string;
   videoId?: string;
   videoThumbnail?: string;
   comment?: string;
@@ -591,6 +598,7 @@ export const createIsolatedNotification = async (params: {
     type === 'comment' ? `${displaySender} commented: "${comment.slice(0, 30)}"` :
     type === 'save' ? `${displaySender} saved your video` :
     type === 'share' ? `${displaySender} shared your video` :
+    (type === 'verification' || type === 'verify') ? 'Account Verified (Blue Tick)' :
     `${displaySender} sent you a notification`;
 
   const defaultMessage =
@@ -599,6 +607,7 @@ export const createIsolatedNotification = async (params: {
     type === 'comment' ? (comment || 'commented on your video') :
     type === 'save' ? 'saved your video' :
     type === 'share' ? 'shared your video' :
+    (type === 'verification' || type === 'verify') ? 'Badhaai ho! Aapka account Masti Video Official dwara verify ho gaya hai aur aapko Blue Tick (Verified Badge) mil gaya hai. 🎉' :
     'new activity';
 
   let notification: AppNotification = {
@@ -769,9 +778,29 @@ export const fetchUserNotifications = async (
       rawItem.read ||
       localReadIds.has(notifId),
     );
+    const isSenderAdmin = isMasterCreatorAdminIdentity(
+      rawItem.actorId,
+      rawItem.senderId,
+      rawItem.fromUserId,
+      rawItem.senderName,
+      rawItem.fromUserName,
+      ...(Array.isArray(rawItem.senderAliases) ? rawItem.senderAliases : []),
+    );
     byId.set(notifId, {
       ...existing,
       ...rawItem,
+      ...(isSenderAdmin
+        ? {
+            senderName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+            fromUserName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+            actorName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+            fromUserId: MASTER_CREATOR_ADMIN_HANDLE,
+            senderAvatar: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+            fromProfilePic: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+            avatar: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+            profilePic: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+          }
+        : {}),
       type: normalizedType,
       notificationId: notifId,
       id: notifId,
@@ -1160,3 +1189,68 @@ export const dismissUserNotifications = async (
     console.warn('[Notification] Could not delete on MastiBase:', err);
   }
 };
+
+/**
+ * Delivers an official congratulations notification + direct chat message
+ * from Masti Video Official when a user is granted a Blue Tick (Verified Badge).
+ */
+export const deliverVerificationAwardNotice = async (params: {
+  recipientId: string;
+  recipientAliases: string[];
+  recipientName?: string;
+  recipientAvatar?: string;
+}): Promise<void> => {
+  const { recipientId, recipientAliases, recipientName, recipientAvatar } = params;
+  const adminId = MASTER_CREATOR_ADMIN_MASTIBASE_ID;
+  const adminHandle = MASTER_CREATOR_ADMIN_HANDLE.replace(/^@+/, '');
+  const adminEmail = MASTER_CREATOR_ADMIN_EMAIL;
+  const adminDisplayName = MASTER_CREATOR_ADMIN_DISPLAY_NAME;
+  const adminAvatar = MASTER_CREATOR_ADMIN_DEFAULT_DP;
+
+  const title = 'Account Verified (Blue Tick)';
+  const messageText =
+    'Badhaai ho! Aapka account Masti Video Official dwara verify ho gaya hai aur aapko Blue Tick (Verified Badge) mil gaya hai. 🎉';
+  const chatText =
+    'Badhaai ho! 🎉 Aapka account Masti Video Official dwara verify ho gaya hai aur aapko Blue Tick (Verified Badge) de diya gaya hai. Ab aap ek verified Masti creator hain! 🇮🇳✨';
+
+  // 1. Create official Activity Notification
+  try {
+    await createIsolatedNotification({
+      recipientId,
+      recipientAliases,
+      senderId: adminId,
+      senderAliases: [adminId, adminHandle, adminEmail, MASTER_CREATOR_ADMIN_FIREBASE_UID],
+      senderName: adminDisplayName,
+      senderAvatar: adminAvatar,
+      type: 'verification',
+      title,
+      message: messageText,
+    });
+  } catch (err) {
+    console.warn('[Notification] deliverVerificationAwardNotice activity failed:', err);
+  }
+
+  // 2. Send official Direct Chat Message
+  try {
+    const { sendDirectChatMessage, chatConversationId } = await import('./chatApi');
+    const convId = chatConversationId(adminId, recipientId);
+    await sendDirectChatMessage({
+      conversationId: convId,
+      senderId: adminId,
+      senderMessagingId: adminId,
+      senderAliases: [adminId, adminHandle, adminEmail, MASTER_CREATOR_ADMIN_FIREBASE_UID],
+      senderName: adminDisplayName,
+      senderAvatar: adminAvatar,
+      recipientId,
+      recipientMessagingId: recipientAliases[0] || recipientId,
+      recipientAliases,
+      recipientName: recipientName || recipientId,
+      recipientAvatar: recipientAvatar || '',
+      text: chatText,
+      clientId: `verified_award_${normalizeId(recipientId)}`,
+    });
+  } catch (err) {
+    console.warn('[Notification] deliverVerificationAwardNotice chat failed:', err);
+  }
+};
+

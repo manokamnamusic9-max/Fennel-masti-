@@ -2,6 +2,7 @@ import { getApps, initializeApp } from 'firebase/app';
 import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
+  deleteUser,
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
@@ -182,12 +183,13 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
         '',
     ).trim();
 
-    const validAvatar =
-      candidateAvatar &&
-      /^https?:\/\//i.test(candidateAvatar) &&
-      !/dicebear|bottts|robohash|images\.unsplash\.com\/photo-1534528741775/i.test(candidateAvatar)
-        ? candidateAvatar
-        : (isMasterAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '');
+    const validAvatar = isMasterAdmin
+      ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+      : candidateAvatar &&
+        /^https?:\/\//i.test(candidateAvatar) &&
+        !/dicebear|bottts|robohash|images\.unsplash\.com\/photo-1534528741775|mb_avatar_1794937509074_6edfe27c/i.test(candidateAvatar)
+          ? candidateAvatar
+          : '';
 
     const loginBody: any = {
       firebaseUid: uid,
@@ -195,7 +197,7 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
       name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (handleWithAt || displayName || 'Masti Creator'),
       username: rawHandle || undefined,
     };
-    if (validAvatar) loginBody.avatarUrl = validAvatar;
+    if (validAvatar && /^https?:\/\//i.test(validAvatar)) loginBody.avatarUrl = validAvatar;
 
     const loginJson = await (
       await fetch('https://masti-basen.lovable.app/api/auth/firebase-login', {
@@ -428,9 +430,11 @@ export const loadOrCreateUserProfile = async (accountIdOrUser: any, savedData?: 
     savedGlobalDp ||
     userObj?.photoURL ||
     '';
-  const persistentDp = rawDp && !/dicebear|bottts|robohash/i.test(rawDp)
-    ? rawDp
-    : (isMasterAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '');
+  const persistentDp = isMasterAdmin
+    ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+    : rawDp && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(rawDp)
+      ? rawDp
+      : '';
   const merged = {
     accountId: uid,
     userId:
@@ -733,3 +737,54 @@ export const forgotPassword = async (emailInput: string) => {
     };
   }
 };
+
+export const deleteCurrentUserAccount = async (): Promise<{
+  success: boolean;
+  requiresRecentLogin?: boolean;
+  error?: string;
+}> => {
+  try {
+    const fbUser = auth?.currentUser;
+    if (!fbUser) {
+      return { success: false, error: 'Account delete karne ke liye pehle login karein.' };
+    }
+
+    const uid = String(fbUser.uid || '').trim();
+    const email = String(fbUser.email || '').trim().toLowerCase();
+
+    await deleteUser(fbUser);
+
+    try {
+      if (uid) {
+        localStorage.removeItem(`@masti_profile_${uid}`);
+        localStorage.removeItem(`@masti_profile_core_${uid}`);
+        localStorage.removeItem(`@masti_profile_dp_${uid}`);
+      }
+      if (email) {
+        localStorage.removeItem(`@masti_uid_map_${email}`);
+      }
+      localStorage.removeItem('@masti_current_user');
+      localStorage.removeItem('@masti_saved_profile_dp');
+      localStorage.setItem('@masti_just_logged_out', '1');
+    } catch {}
+
+    currentUser = null;
+    lastSyncAtByUid.clear();
+    authListeners.forEach((fn) => fn(null));
+    return { success: true };
+  } catch (err: any) {
+    const code = String(err?.code || '').trim();
+    if (code === 'auth/requires-recent-login') {
+      return {
+        success: false,
+        requiresRecentLogin: true,
+        error: 'Security verification ke liye pehle Logout karke dubara Login karein, phir Delete Account dabayein.',
+      };
+    }
+    return {
+      success: false,
+      error: friendlyFirebaseAuthError(err, 'Account delete nahi ho saka. Dobara try karein.'),
+    };
+  }
+};
+

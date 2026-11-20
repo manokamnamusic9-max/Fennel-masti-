@@ -219,7 +219,7 @@ if (!fs.existsSync(googleServicesJsonPath)) {
 
 // 11. Sync AdMob APPLICATION_ID in AndroidManifest.xml from MastiBase (with fallback)
 const manifestPath = path.join(appDir, 'src', 'main', 'AndroidManifest.xml');
-const DEFAULT_ADMOB_APP_ID = 'ca-app-pub-3940256099942544~3347511713';
+const DEFAULT_ADMOB_APP_ID = 'ca-app-pub-2157984710551814~4141673875';
 
 async function syncAdMobManifestAppId() {
   if (!fs.existsSync(manifestPath)) {

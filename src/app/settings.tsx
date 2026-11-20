@@ -32,8 +32,13 @@ import VerifiedBadge from '../components/VerifiedBadge';
 import { openPermissionsGuide } from '../components/SequentialPermissionsModal';
 import PullToRefreshIndicator from '../components/PullToRefreshIndicator';
 import { usePullToRefresh } from '../hooks/usePullToRefresh';
-import { onAuthStateChanged, signOutUser } from '../lib/auth';
-import { appAuth } from '../lib/auth';
+import {
+  appAuth,
+  deleteCurrentUserAccount,
+  forgotPassword,
+  onAuthStateChanged,
+  signOutUser,
+} from '../lib/auth';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   MASTI_VIDEO_DEFAULT_QUALITY,
@@ -964,6 +969,9 @@ export default function SettingsScreen() {
   const [blockedAccountsError, setBlockedAccountsError] = useState('');
   const [languageModal, setLanguageModal] = useState(false);
   const [aboutModal, setAboutModal] = useState(false);
+  const [legalDocType, setLegalDocType] = useState<'privacy' | 'terms' | 'licenses' | null>(null);
+  const [faqModal, setFaqModal] = useState(false);
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   const [accountModal, setAccountModal] = useState(false);
   const [helpModal, setHelpModal] = useState(false);
   const [supportChatVisible, setSupportChatVisible] = useState(false);
@@ -1957,6 +1965,14 @@ export default function SettingsScreen() {
       setCommunityModal(false);
       return true;
     }
+    if (faqModal) {
+      setFaqModal(false);
+      return true;
+    }
+    if (legalDocType !== null) {
+      setLegalDocType(null);
+      return true;
+    }
     if (aboutModal) {
       setAboutModal(false);
       return true;
@@ -2022,18 +2038,56 @@ export default function SettingsScreen() {
   };
 
   const handleDeleteAccount = () => {
+    const activeUser = appAuth.currentUser;
+    if (!activeUser?.uid) {
+      Alert.alert(
+        'Login required',
+        'Account delete karne ke liye pehle Masti Video account mein login karein.',
+      );
+      return;
+    }
+    if (isDeletingAccount) return;
+
     Alert.alert(
       'Delete Account',
-      'Are you sure you want to permanently delete your account? This action cannot be undone.',
+      'Kya aap apna Masti Video account permanently delete karna chahte hain? Isse aapka login session aur app data remove ho jayega. Yeh action wapas nahi ho sakta.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Delete',
+          text: 'Delete Permanently',
           style: 'destructive',
-          onPress: () =>
-            showSuccessToast('Your account has been permanently deleted.'),
+          onPress: async () => {
+            setIsDeletingAccount(true);
+            try {
+              const uid = String(activeUser.uid || '').trim();
+              const res = await deleteCurrentUserAccount();
+              if (!res.success) {
+                Alert.alert(
+                  'Account Delete',
+                  res.error || 'Account delete nahi ho saka. Dobara try karein.',
+                );
+                return;
+              }
+              try {
+                if (uid) {
+                  const blocksSnap = await getDocs(
+                    query(collection(db, 'userBlocks'), where('blockerId', '==', uid)),
+                  );
+                  await Promise.all(
+                    blocksSnap.docs.map((item) =>
+                      deleteDoc(doc(db, 'userBlocks', item.id)),
+                    ),
+                  );
+                }
+              } catch {}
+              showSuccessToast('Aapka account permanently delete kar diya gaya hai.');
+              router.replace('/');
+            } finally {
+              setIsDeletingAccount(false);
+            }
+          },
         },
-      ]
+      ],
     );
   };
 
@@ -3263,12 +3317,80 @@ export default function SettingsScreen() {
                 <Ionicons name="close" size={24} color="#fff" />
               </Pressable>
             </View>
-            <Text style={styles.modalSub}>Manage your account details</Text>
+            <Text style={styles.modalSub}>
+              {appAuth.currentUser?.email
+                ? `Signed in as ${appAuth.currentUser.email}`
+                : appAuth.currentUser?.phoneNumber
+                  ? `Signed in with ${appAuth.currentUser.phoneNumber}`
+                  : 'Manage your account and security'}
+            </Text>
             {[
-              { icon: 'person-outline' as const, label: 'Edit Profile', sub: 'Change name, bio & photo' },
-              { icon: 'lock-closed-outline' as const, label: 'Change Password', sub: 'Update your password' },
-              { icon: 'mail-outline' as const, label: 'Change Email', sub: 'Update your email address' },
-              { icon: 'phone-portrait-outline' as const, label: 'Change Phone', sub: 'Update your phone number' },
+              {
+                icon: 'person-outline' as const,
+                label: 'Edit Profile',
+                sub: 'Change name, bio, DP & social links on Profile tab',
+                action: () => {
+                  setAccountModal(false);
+                  handleBack();
+                },
+              },
+              {
+                icon: 'lock-closed-outline' as const,
+                label: 'Reset Password',
+                sub: appAuth.currentUser?.email
+                  ? `Send password reset link to ${appAuth.currentUser.email}`
+                  : 'Sign in with email to reset password',
+                action: async () => {
+                  const email = String(appAuth.currentUser?.email || '').trim();
+                  if (!email || email.endsWith('@phone.firebase.masti.in')) {
+                    Alert.alert(
+                      'Password Reset',
+                      'Password reset sirf email accounts ke liye available hai.',
+                    );
+                    return;
+                  }
+                  const res = await forgotPassword(email);
+                  setAccountModal(false);
+                  if (res.success) {
+                    showSuccessToast(`Password reset email ${email} par bhej diya gaya hai.`);
+                  } else {
+                    Alert.alert('Password Reset', res.error || 'Email nahi bheja ja saka.');
+                  }
+                },
+              },
+              {
+                icon: 'log-out-outline' as const,
+                label: 'Log Out',
+                sub: 'Sign out from this device',
+                action: () => {
+                  setAccountModal(false);
+                  if (!appAuth.currentUser) {
+                    Alert.alert('Log Out', 'Aap abhi logged in nahi hain.');
+                    return;
+                  }
+                  Alert.alert('Log Out', 'Kya aap logout karna chahte hain?', [
+                    { text: 'Cancel', style: 'cancel' },
+                    {
+                      text: 'Log Out',
+                      style: 'destructive',
+                      onPress: async () => {
+                        await signOutUser();
+                        showSuccessToast('Logged out successfully.');
+                        router.replace('/');
+                      },
+                    },
+                  ]);
+                },
+              },
+              {
+                icon: 'person-remove-outline' as const,
+                label: 'Delete Account',
+                sub: 'Permanently delete your account & local session',
+                action: () => {
+                  setAccountModal(false);
+                  handleDeleteAccount();
+                },
+              },
             ].map((opt, i, arr) => (
               <TouchableOpacity
                 key={opt.label}
@@ -3277,8 +3399,7 @@ export default function SettingsScreen() {
                   (i < arr.length - 1 || verificationEnabled) && styles.listItemBorder,
                 ]}
                 onPress={() => {
-                  setAccountModal(false);
-                  Alert.alert(opt.label, `${opt.sub} — Feature coming soon!`);
+                  void opt.action();
                 }}
               >
                 <View style={[styles.listIconBox, { backgroundColor: '#1c3a5e' }]}>
@@ -3335,7 +3456,7 @@ export default function SettingsScreen() {
               { icon: 'chatbubble-ellipses-outline' as const, label: 'Chat with Support', sub: 'Talk to our support team' },
               { icon: 'document-text-outline' as const, label: 'FAQs', sub: 'Frequently asked questions' },
               { icon: 'bug-outline' as const, label: 'Report a Bug', sub: 'Help us improve the app' },
-              { icon: 'star-outline' as const, label: 'Rate the App', sub: 'Share your feedback' },
+              { icon: 'star-outline' as const, label: 'Rate the App', sub: 'Share your feedback on Google Play' },
             ].map((opt, i, arr) => (
               <TouchableOpacity
                 key={opt.label}
@@ -3349,8 +3470,16 @@ export default function SettingsScreen() {
                     void openBugReport();
                     return;
                   }
+                  if (opt.label === 'FAQs') {
+                    setHelpModal(false);
+                    setFaqModal(true);
+                    return;
+                  }
                   setHelpModal(false);
-                  Alert.alert(opt.label, `${opt.sub} — Feature coming soon!`);
+                  void Linking.openURL('https://play.google.com/store/apps/details?id=com.mastivideo.app')
+                    .catch(() => {
+                      showSuccessToast('Shukriya! Play Store par Masti Video ko rate zaroor karein.');
+                    });
                 }}
               >
                 <View style={[styles.listIconBox, { backgroundColor: '#7c3000' }]}>
@@ -3696,20 +3825,40 @@ export default function SettingsScreen() {
                 <Ionicons name="close" size={24} color="#fff" />
               </Pressable>
             </View>
-            <Text style={styles.modalSub}>Connect with our community</Text>
+            <Text style={styles.modalSub}>Connect with Masti Video community &amp; safety</Text>
             {[
-              { icon: 'logo-discord' as const, label: 'Discord Server', sub: 'Join our Discord community' },
-              { icon: 'logo-instagram' as const, label: 'Instagram', sub: 'Follow us on Instagram' },
-              { icon: 'logo-youtube' as const, label: 'YouTube', sub: 'Subscribe to our channel' },
-              { icon: 'people-outline' as const, label: 'Forums', sub: 'Discuss with other creators' },
+              {
+                icon: 'shield-checkmark-outline' as const,
+                label: 'Community Guidelines',
+                sub: 'Safety rules, zero-tolerance UGC policy & moderation',
+                action: () => {
+                  setCommunityModal(false);
+                  setLegalDocType('terms');
+                },
+              },
+              {
+                icon: 'chatbubble-ellipses-outline' as const,
+                label: 'Official Support Chat',
+                sub: 'Connect directly with Masti Video Official team',
+                action: () => {
+                  setCommunityModal(false);
+                  void openSupportChat();
+                },
+              },
+              {
+                icon: 'bug-outline' as const,
+                label: 'Creator Feedback & Bug Report',
+                sub: 'Send suggestions or screenshots to improve Masti Video',
+                action: () => {
+                  setCommunityModal(false);
+                  void openBugReport();
+                },
+              },
             ].map((opt, i, arr) => (
               <TouchableOpacity
                 key={opt.label}
                 style={[styles.listItem, i < arr.length - 1 && styles.listItemBorder]}
-                onPress={() => {
-                  setCommunityModal(false);
-                  Alert.alert(opt.label, `${opt.sub} — Coming soon!`);
-                }}
+                onPress={opt.action}
               >
                 <View style={[styles.listIconBox, { backgroundColor: '#4c1d95' }]}>
                   <Ionicons name={opt.icon} size={18} color="#fff" />
@@ -3752,16 +3901,16 @@ export default function SettingsScreen() {
               <Text style={styles.aboutVersion}>Version 1.0.0</Text>
             </View>
             {[
-              { label: 'Privacy Policy', icon: 'shield-outline' as const },
-              { label: 'Terms of Service', icon: 'document-outline' as const },
-              { label: 'Licenses', icon: 'code-slash-outline' as const },
+              { key: 'privacy' as const, label: 'Privacy Policy', icon: 'shield-outline' as const },
+              { key: 'terms' as const, label: 'Terms of Service', icon: 'document-outline' as const },
+              { key: 'licenses' as const, label: 'Licenses', icon: 'code-slash-outline' as const },
             ].map((opt, i, arr) => (
               <TouchableOpacity
                 key={opt.label}
                 style={[styles.listItem, i < arr.length - 1 && styles.listItemBorder]}
                 onPress={() => {
                   setAboutModal(false);
-                  Alert.alert(opt.label, 'Opening ' + opt.label + '...');
+                  setLegalDocType(opt.key);
                 }}
               >
                 <View style={[styles.listIconBox, { backgroundColor: '#2e1065' }]}>
@@ -3771,6 +3920,160 @@ export default function SettingsScreen() {
                 <Ionicons name="chevron-forward" size={16} color="#555" />
               </TouchableOpacity>
             ))}
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── Legal Document Modal (Privacy Policy / Terms / Licenses) ── */}
+      <Modal
+        visible={legalDocType !== null}
+        animationType="slide"
+        transparent={false}
+        statusBarTranslucent
+        navigationBarTranslucent
+        onRequestClose={() => setLegalDocType(null)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalSheet, { paddingTop: modalTopInset }]}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>
+                {legalDocType === 'privacy'
+                  ? 'Privacy Policy'
+                  : legalDocType === 'terms'
+                    ? 'Terms of Service'
+                    : 'Open Source Licenses'}
+              </Text>
+              <Pressable onPress={() => setLegalDocType(null)} hitSlop={10}>
+                <Ionicons name="close" size={24} color="#fff" />
+              </Pressable>
+            </View>
+            <ScrollView showsVerticalScrollIndicator={false} style={{ flex: 1 }}>
+              {legalDocType === 'privacy' && (
+                <View style={{ paddingBottom: 32, gap: 12 }}>
+                  <Text style={styles.modalSub}>
+                    Effective Date: November 2026 · Masti Video (com.mastivideo.app)
+                  </Text>
+                  <Text style={{ color: '#e4e4e7', fontSize: 14, lineHeight: 22 }}>
+                    Masti Video respects your privacy. We collect only the information needed to provide account login (Email/Phone OTP), creator profiles (name, username, bio, profile photo), short-video feeds, direct chat, and safety moderation.
+                  </Text>
+                  <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', marginTop: 6 }}>
+                    Permissions Used
+                  </Text>
+                  <Text style={{ color: '#d4d4d8', fontSize: 14, lineHeight: 21 }}>
+                    • Camera &amp; Microphone: Used only when you record videos or make audio/video calls.{'\n'}
+                    • Photos &amp; Videos: Used only when you choose media to upload or save downloaded reels.{'\n'}
+                    • Notifications: Used for likes, comments, follows, direct messages, and verification updates.
+                  </Text>
+                  <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', marginTop: 6 }}>
+                    Advertising &amp; Safety
+                  </Text>
+                  <Text style={{ color: '#d4d4d8', fontSize: 14, lineHeight: 21 }}>
+                    Android builds may serve ads through Google AdMob in accordance with Google Play policies. You can report any abusive video, profile, or message and block any user anytime.
+                  </Text>
+                  <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', marginTop: 6 }}>
+                    Account Deletion &amp; Contact
+                  </Text>
+                  <Text style={{ color: '#d4d4d8', fontSize: 14, lineHeight: 21 }}>
+                    You can permanently delete your account inside Settings → Delete Account. For privacy requests, contact rajkalikumar8789@gmail.com or Help &amp; Support → Chat with Support.
+                  </Text>
+                </View>
+              )}
+              {legalDocType === 'terms' && (
+                <View style={{ paddingBottom: 32, gap: 12 }}>
+                  <Text style={styles.modalSub}>
+                    Effective Date: November 2026 · Community Safety &amp; Terms
+                  </Text>
+                  <Text style={{ color: '#e4e4e7', fontSize: 14, lineHeight: 22 }}>
+                    By using Masti Video, you agree to follow our Community Guidelines and applicable laws.
+                  </Text>
+                  <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', marginTop: 6 }}>
+                    1. Zero Tolerance for Objectionable Content
+                  </Text>
+                  <Text style={{ color: '#d4d4d8', fontSize: 14, lineHeight: 21 }}>
+                    Hate speech, harassment, bullying, sexually explicit content, child exploitation, graphic violence, impersonation, and spam are strictly prohibited. Violating accounts and content are removed.
+                  </Text>
+                  <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', marginTop: 6 }}>
+                    2. Copyright &amp; Creator Ownership
+                  </Text>
+                  <Text style={{ color: '#d4d4d8', fontSize: 14, lineHeight: 21 }}>
+                    Upload only content you own or have permission to share.
+                  </Text>
+                  <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', marginTop: 6 }}>
+                    3. Reporting, Blocking &amp; Account Deletion
+                  </Text>
+                  <Text style={{ color: '#d4d4d8', fontSize: 14, lineHeight: 21 }}>
+                    Use Report Video, Report Profile, or Block User on any post/profile/chat to filter unwanted content immediately. You may delete your account anytime in Settings.
+                  </Text>
+                </View>
+              )}
+              {legalDocType === 'licenses' && (
+                <View style={{ paddingBottom: 32, gap: 10 }}>
+                  <Text style={styles.modalSub}>
+                    Open Source Software Acknowledgements
+                  </Text>
+                  <Text style={{ color: '#d4d4d8', fontSize: 14, lineHeight: 22 }}>
+                    Masti Video includes open-source packages licensed under MIT and Apache-2.0, including React, Vite, Capacitor, Capacitor Community AdMob, Expo Vector Icons, Firebase JS SDK, and Tailwind CSS.
+                  </Text>
+                </View>
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── FAQs Modal ── */}
+      <Modal
+        visible={faqModal}
+        animationType="slide"
+        transparent={false}
+        statusBarTranslucent
+        navigationBarTranslucent
+        onRequestClose={() => setFaqModal(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalSheet, { paddingTop: modalTopInset }]}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Frequently Asked Questions</Text>
+              <Pressable onPress={() => setFaqModal(false)} hitSlop={10}>
+                <Ionicons name="close" size={24} color="#fff" />
+              </Pressable>
+            </View>
+            <ScrollView showsVerticalScrollIndicator={false} style={{ flex: 1 }}>
+              {[
+                {
+                  q: 'How do I report a video or block a user?',
+                  a: 'Tap the Share / Options icon on any video, or open the menu on a profile or chat, and select Report or Block. Blocked creators are hidden immediately from your feed.',
+                },
+                {
+                  q: 'How do I get a Blue Tick (Verified Badge)?',
+                  a: 'Blue Tick verification is reviewed and granted by Masti Video Official administration. You will receive an Inbox notification once verified.',
+                },
+                {
+                  q: 'How do I change my profile DP, name, or bio?',
+                  a: 'Go to your Profile tab and tap Edit Profile to update your photo, display name, username, bio, and social links.',
+                },
+                {
+                  q: 'How do I permanently delete my account?',
+                  a: 'Open Settings → Delete Account and confirm. Your authentication account and local app session will be permanently removed.',
+                },
+              ].map((item) => (
+                <View
+                  key={item.q}
+                  style={{
+                    paddingVertical: 14,
+                    borderBottomWidth: 1,
+                    borderBottomColor: 'rgba(255,255,255,0.08)',
+                  }}
+                >
+                  <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', marginBottom: 6 }}>
+                    {item.q}
+                  </Text>
+                  <Text style={{ color: '#cbd5e1', fontSize: 13.5, lineHeight: 20 }}>
+                    {item.a}
+                  </Text>
+                </View>
+              ))}
+            </ScrollView>
           </View>
         </View>
       </Modal>

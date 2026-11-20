@@ -1,8 +1,13 @@
 import {
+  MASTER_CREATOR_ADMIN_DEFAULT_DP,
+  MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+  MASTER_CREATOR_ADMIN_EMAIL,
+  MASTER_CREATOR_ADMIN_HANDLE,
   deleteMastiBaseNotifications,
   getCachedMastiBaseAliases,
   getMastiBaseChatConversation,
   getMastiBaseChatNotifications,
+  isMasterCreatorAdminIdentity,
   isPlaceholderActorValue,
   lookupMastiBaseUser,
   normalizeMastiAvatarUrl,
@@ -552,9 +557,28 @@ const dedupeConversationSummaries = (
     }
   }
 
-  return merged.sort(
-    (a, b) => (Date.parse(b.lastMessageAt || '') || 0) - (Date.parse(a.lastMessageAt || '') || 0),
-  );
+  return merged
+    .map((conv) => {
+      const isAdminPeer = isMasterCreatorAdminIdentity(
+        conv.peerId,
+        conv.peerName,
+        conv.peerUserId,
+        conv.peerEmail,
+        conv.peerAuthId,
+        ...(conv.peerAliases || []),
+      );
+      if (!isAdminPeer) return conv;
+      return {
+        ...conv,
+        peerName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+        peerUserId: MASTER_CREATOR_ADMIN_HANDLE,
+        peerEmail: MASTER_CREATOR_ADMIN_EMAIL,
+        peerAvatar: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+      };
+    })
+    .sort(
+      (a, b) => (Date.parse(b.lastMessageAt || '') || 0) - (Date.parse(a.lastMessageAt || '') || 0),
+    );
 };
 
 export const getDirectChatConversations = async (
@@ -914,21 +938,39 @@ export const getDirectChatMessages = async (
     if (clientId) seenClientIds.add(clientId);
     seenSemantic.add(semanticKey);
 
+    const isAdminSender = isMasterCreatorAdminIdentity(
+      normSender,
+      senderRaw,
+      m.senderName,
+      ...(Array.isArray(m.senderAliases) ? m.senderAliases : []),
+    );
+    const isAdminRecipient = isMasterCreatorAdminIdentity(
+      normRecipient,
+      m.recipientName,
+      ...(Array.isArray(m.recipientAliases) ? m.recipientAliases : []),
+    );
     deduped.push({
       id,
       clientId,
       conversationId,
       senderId: normSender || senderRaw,
       senderAliases: Array.isArray(m.senderAliases) ? m.senderAliases : undefined,
-      senderName:
-        m.senderName && !isPlaceholderActorValue(m.senderName)
-          ? String(m.senderName)
-          : normSender || senderRaw,
-      senderAvatar: normalizeMastiAvatarUrl(m.senderAvatar || ''),
+      senderName: isAdminSender
+        ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+        : (m.senderName && !isPlaceholderActorValue(m.senderName)
+            ? String(m.senderName)
+            : normSender || senderRaw),
+      senderAvatar: isAdminSender
+        ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+        : normalizeMastiAvatarUrl(m.senderAvatar || ''),
       recipientId: normRecipient,
       recipientAliases: Array.isArray(m.recipientAliases) ? m.recipientAliases : undefined,
-      recipientName: m.recipientName ? String(m.recipientName) : undefined,
-      recipientAvatar: normalizeMastiAvatarUrl(m.recipientAvatar || ''),
+      recipientName: isAdminRecipient
+        ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+        : (m.recipientName ? String(m.recipientName) : undefined),
+      recipientAvatar: isAdminRecipient
+        ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+        : normalizeMastiAvatarUrl(m.recipientAvatar || ''),
       text,
       createdAt,
       read: Boolean(m.read),

@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build Android Debug APK
+    name: Build Signed Android Release APK & AAB
     runs-on: ubuntu-latest
 
     steps:
@@ -52,34 +52,84 @@ jobs:
         run: node scripts/prepare-android.js
 
 
-      - name: Build Android Debug APK with Gradle
+      - name: Build Signed Release APK & AAB
+        id: build_release
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          cd android
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          mkdir -p build-output keystore-backup
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Using repository release keystore from GitHub Secrets..."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/release-keystore.jks
+            export ANDROID_KEYSTORE_FILE="$(pwd)/android/app/release-keystore.jks"
+            echo "generated=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret found — generating a signed 2048-bit Release Keystore automatically..."
+            GEN_PASS="$(openssl rand -hex 16)"
+            GEN_ALIAS="mastivideo"
+            keytool -genkeypair -noprompt \
+              -keystore android/app/release-keystore.jks \
+              -alias "$GEN_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$GEN_PASS" -keypass "$GEN_PASS" \
+              -dname "CN=Masti Video, OU=Mobile, O=Masti Video, L=India, S=India, C=IN"
+            cp android/app/release-keystore.jks keystore-backup/masti-release.jks
+            base64 -w 0 android/app/release-keystore.jks > keystore-backup/ANDROID_KEYSTORE_BASE64.txt
+            {
+              echo "ANDROID_KEYSTORE_PASSWORD=$GEN_PASS"
+              echo "ANDROID_KEY_ALIAS=$GEN_ALIAS"
+              echo "ANDROID_KEY_PASSWORD=$GEN_PASS"
+              echo "Add these 4 values (+ ANDROID_KEYSTORE_BASE64.txt) to GitHub Repo -> Settings -> Secrets and variables -> Actions so future updates keep the same signature."
+            } > keystore-backup/SECRETS_TO_SAVE.txt
+            export ANDROID_KEYSTORE_FILE="$(pwd)/android/app/release-keystore.jks"
+            export ANDROID_KEYSTORE_PASSWORD="$GEN_PASS"
+            export ANDROID_KEY_ALIAS="$GEN_ALIAS"
+            export ANDROID_KEY_PASSWORD="$GEN_PASS"
+            echo "generated=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Prepare APK for Release
-        run: |
-          mkdir -p build-output
-          find android/app/build/outputs/apk -name "*.apk" -exec cp {} build-output/Masti-Video.apk \;
+          cd android
+          ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
+          cd ..
+
+          find android/app/build/outputs/apk/release -name "*.apk" -exec cp {} build-output/Masti-Video-Release.apk \;
+          find android/app/build/outputs/bundle/release -name "*.aab" -exec cp {} build-output/Masti-Video-Release.aab \;
+          rm -f android/app/release-keystore.jks
+          if [ ! -f build-output/Masti-Video-Release.apk ]; then
+            echo "Error: Masti-Video-Release.apk was not generated"
+            exit 1
+          fi
           ls -lh build-output/
 
-      - name: Upload APK Artifact
+      - name: Upload Signed Release APK & AAB Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Masti-Video-Debug-APK
-          path: build-output/Masti-Video.apk
+          name: Masti-Video-Release-Build
+          path: build-output/*
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload Keystore Backup Artifact (Save for Future Updates)
+        if: steps.build_release.outputs.generated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Masti-Video-Keystore-Backup-PRIVATE
+          path: keystore-backup/*
+          if-no-files-found: ignore
+          retention-days: 90
 
       - name: Publish Direct Download GitHub Release
         uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
-          tag_name: v1.0.0
-          name: "Masti Video APK v1.0.0"
-          body: "Direct Downloadable APK for Masti Video Android App."
+          tag_name: v1.0.1
+          name: "Masti Video Release v1.0.1"
+          body: "Signed Release APK & Play Store AAB for Masti Video."
           draft: false
           prerelease: false
-          files: build-output/Masti-Video.apk
+          files: build-output/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
