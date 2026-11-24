@@ -4,6 +4,7 @@ import {
   Animated,
   Dimensions,
   KeyboardAvoidingView,
+  Linking,
   Modal,
   Platform,
   ScrollView,
@@ -498,6 +499,27 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
                   </TouchableOpacity>
                 </View>
 
+                <TouchableOpacity
+                  style={styles.legalNoticeRow}
+                  activeOpacity={0.75}
+                  onPress={() => {
+                    const privacyUrl = 'https://masti-video.vercel.app/privacy-policy';
+                    try {
+                      const nativeBridge =
+                        typeof window !== 'undefined' ? (window as any).AndroidBridge : undefined;
+                      if (nativeBridge && typeof nativeBridge.openExternalUrl === 'function') {
+                        if (nativeBridge.openExternalUrl(privacyUrl)) return;
+                      }
+                    } catch {}
+                    void Linking.openURL(privacyUrl).catch(() => {});
+                  }}
+                >
+                  <LocalizedText style={styles.legalNoticeText}>
+                    By continuing, you agree to our{' '}
+                    <LocalizedText style={styles.legalNoticeLink}>Privacy Policy</LocalizedText>
+                  </LocalizedText>
+                </TouchableOpacity>
+
                 {Platform.OS === 'web' && <View nativeID="recaptcha-container" style={styles.recaptchaContainer} />}
               </ScrollView>
             </KeyboardAvoidingView>
@@ -785,6 +807,22 @@ const styles = StyleSheet.create({
     fontSize: 22,
     fontWeight: '800',
     color: '#EA4335',
+  },
+  legalNoticeRow: {
+    marginTop: 22,
+    alignItems: 'center',
+    paddingHorizontal: 12,
+  },
+  legalNoticeText: {
+    color: '#777',
+    fontSize: 12,
+    textAlign: 'center',
+    lineHeight: 18,
+  },
+  legalNoticeLink: {
+    color: '#38bdf8',
+    fontWeight: '600',
+    textDecorationLine: 'underline',
   },
   recaptchaContainer: {
     width: 1,

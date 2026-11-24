@@ -821,6 +821,44 @@ export const getCachedMastiBaseFeedSync = (): any[] => {
   }
 };
 
+const fetchFeedWithTimeout = async (url: string, options: RequestInit = {}, timeoutMs = 9000): Promise<Response> => {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, {
+      cache: 'no-store',
+      ...options,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
+
+export const checkMastiBaseReachable = async (): Promise<boolean> => {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  try {
+    const res = await fetchFeedWithTimeout(
+      `${API_BASE}/api/videos/feed?page=1&limit=1&_t=${Date.now()}`,
+      { headers: apiHeaders() },
+      6000,
+    );
+    if (res && res.ok) return true;
+  } catch {}
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    const retryRes = await fetchFeedWithTimeout(
+      `${API_BASE}/api/videos/feed?page=1&limit=1&_t=${Date.now()}`,
+      { headers: apiHeaders() },
+      6000,
+    );
+    if (retryRes && retryRes.ok) return true;
+  } catch {}
+  return false;
+};
+
 export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) => {
   const viewerParam = viewerId ? `&viewerId=${encodeURIComponent(String(viewerId).trim())}` : '';
   const serverMetaPromise = raceWithLocalFallback(
@@ -835,20 +873,30 @@ export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) 
     fetchServerDeletedVideoIds().catch(() => getLocalDeletedVideoIdsMap()),
     getLocalDeletedVideoIdsMap,
   );
+  const canTryRelativeProxy =
+    typeof window !== 'undefined' &&
+    !(window.location?.protocol === 'capacitor:' || (window.location?.hostname === 'localhost' && !window.location?.port));
   try {
     let res: Response | null = null;
+    const remoteFeedUrl = `${API_BASE}/api/videos/feed?page=${page}&limit=${limit}${viewerParam}`;
     try {
-      res = await fetch(`${API_BASE}/api/videos/feed?page=${page}&limit=${limit}${viewerParam}`, {
-        headers: apiHeaders(),
-      });
+      res = await fetchFeedWithTimeout(remoteFeedUrl, { headers: apiHeaders() }, 10000);
     } catch {
-      // Fallback to local server proxy
-      res = await fetch(`/api/videos/feed?page=${page}&limit=${limit}${viewerParam}`).catch(() => null);
+      res = null;
     }
 
-    if (!res || !res.ok) {
+    if ((!res || !res.ok) && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
       try {
-        res = await fetch(`/api/videos/feed?page=${page}&limit=${limit}${viewerParam}`).catch(() => null);
+        res = await fetchFeedWithTimeout(remoteFeedUrl, { headers: apiHeaders() }, 10000);
+      } catch {
+        res = null;
+      }
+    }
+
+    if ((!res || !res.ok) && canTryRelativeProxy) {
+      try {
+        res = await fetchFeedWithTimeout(`/api/videos/feed?page=${page}&limit=${limit}${viewerParam}`, {}, 5000).catch(() => null);
       } catch {}
     }
 
@@ -2785,21 +2833,281 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
         ? (remoteBio || permanentAdmin?.bio || MASTER_CREATOR_ADMIN_BIO)
         : remoteBio;
 
+      const ownerHandle = isAdminProfile
+        ? MASTER_CREATOR_ADMIN_HANDLE
+        : (rawUsername ? `@${rawUsername.replace(/^@+/, '')}` : (resolvedEmail || cleanIdentifier));
+      const ownerId = isAdminProfile ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : (resolvedId || resolvedEmail || cleanIdentifier);
+      const ownerName = isAdminProfile ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (rawName || 'Masti Creator');
+      const ownerEmail = isAdminProfile ? MASTER_CREATOR_ADMIN_EMAIL : (resolvedEmail || undefined);
+      const ownerAliases = Array.from(
+        new Set(
+          [
+            ownerId,
+            resolvedId,
+            ownerHandle,
+            rawUsername,
+            ownerEmail,
+            cleanIdentifier,
+            ...(isAdminProfile ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
+          ]
+            .map((v) => String(v ?? '').trim().replace(/^@+/, '').toLowerCase())
+            .filter(Boolean),
+        ),
+      );
+
+      const isGenericFollowLabel = (val: any) => {
+        const s = String(val ?? '').trim().replace(/^@+/, '').toLowerCase();
+        return (
+          !s ||
+          s === 'usr_anonymous' ||
+          s === 'anonymous' ||
+          s === 'guest' ||
+          s === 'user' ||
+          s === 'creator' ||
+          s === 'someone' ||
+          s === 'unknown' ||
+          s === 'masti user' ||
+          s === 'masti creator' ||
+          s === 'new user' ||
+          s === 'newuser'
+        );
+      };
+
+      const normalizeFollowActor = (raw: any, side: 'follower' | 'followee') => {
+        if (!raw || typeof raw !== 'object') return null;
+        const prefix = side === 'follower' ? 'follower' : 'following';
+        const altPrefix = side === 'follower' ? 'follower' : 'followee';
+        const rawActorId = String(
+          raw[`${prefix}Id`] ??
+            raw[`${altPrefix}Id`] ??
+            raw[`${altPrefix}UserId`] ??
+            raw[`${altPrefix}BackendId`] ??
+            raw.actorId ??
+            raw.senderId ??
+            raw.fromUserId ??
+            raw.userId ??
+            '',
+        ).trim();
+        const rawUsernameField = String(
+          raw[`${prefix}Username`] ??
+            raw[`${altPrefix}Username`] ??
+            raw[`${prefix}Handle`] ??
+            raw[`${altPrefix}Handle`] ??
+            raw.actorUsername ??
+            raw.username ??
+            '',
+        ).trim();
+        const rawEmailField = String(
+          raw[`${prefix}Email`] ??
+            raw[`${altPrefix}Email`] ??
+            raw.actorEmail ??
+            raw.email ??
+            '',
+        )
+          .trim()
+          .toLowerCase();
+        const rawActorName = String(
+          raw[`${prefix}Name`] ??
+            raw[`${altPrefix}Name`] ??
+            raw.actorName ??
+            raw.senderName ??
+            raw.fromUserName ??
+            raw.name ??
+            '',
+        ).trim();
+        const rawPic = normalizeMastiAvatarUrl(
+          raw[`${prefix}Avatar`] ??
+            raw[`${altPrefix}Avatar`] ??
+            raw[`${altPrefix}Pic`] ??
+            raw[`${prefix}Pic`] ??
+            raw.actorAvatar ??
+            raw.senderAvatar ??
+            raw.avatarUrl ??
+            raw.profileImage ??
+            '',
+        );
+        const actorVerified = parseMastiBaseVerifiedFlag(
+          raw[`${prefix}Verified`] ?? raw[`${altPrefix}Verified`] ?? raw.isVerified,
+        );
+
+        const anonActorId = isGenericFollowLabel(rawActorId);
+        const validHandleSource =
+          (!isGenericFollowLabel(rawUsernameField) && rawUsernameField) ||
+          (!anonActorId && !rawActorId.startsWith('usr_') && rawActorId.length <= 32 && rawActorId) ||
+          (!isGenericFollowLabel(rawActorName) && !/\s/.test(rawActorName) && rawActorName) ||
+          (!isGenericFollowLabel(rawActorName) && rawActorName.replace(/\s+/g, '')) ||
+          '';
+
+        let canonicalHandle = '';
+        if (validHandleSource) {
+          canonicalHandle = validHandleSource.includes('@') && validHandleSource.includes('.')
+            ? validHandleSource
+            : `@${validHandleSource.replace(/^@+/, '')}`;
+        } else if (rawEmailField && !rawEmailField.endsWith('@mastiapp.io')) {
+          canonicalHandle = rawEmailField;
+        } else if (!anonActorId) {
+          canonicalHandle = rawActorId;
+        } else if (raw.id) {
+          canonicalHandle = String(raw.id).trim();
+        }
+
+        if (!canonicalHandle) return null;
+
+        const actorBackendUid =
+          !anonActorId && (rawActorId.startsWith('usr_') || rawActorId.length >= 20)
+            ? rawActorId
+            : String(raw[`${altPrefix}Uid`] || raw[`${prefix}Uid`] || '').trim() || undefined;
+
+        const actorAliases = Array.from(
+          new Set(
+            [
+              canonicalHandle,
+              rawUsernameField,
+              rawEmailField,
+              actorBackendUid,
+              !anonActorId ? rawActorId : '',
+              !isGenericFollowLabel(rawActorName) && !/\s/.test(rawActorName) ? rawActorName : '',
+            ]
+              .map((v) => String(v ?? '').trim().replace(/^@+/, '').toLowerCase())
+              .filter((k) => Boolean(k) && !isGenericFollowLabel(k)),
+          ),
+        );
+
+        // Guard against self-follow records
+        if (actorAliases.some((k) => ownerAliases.includes(k))) return null;
+
+        const displayName = !isGenericFollowLabel(rawActorName)
+          ? rawActorName
+          : canonicalHandle.replace(/^@+/, '');
+
+        return {
+          canonicalHandle,
+          displayName,
+          avatar: rawPic,
+          email: rawEmailField || undefined,
+          uid: actorBackendUid,
+          verified: actorVerified,
+          aliases: actorAliases.length > 0 ? actorAliases : [canonicalHandle.replace(/^@+/, '').toLowerCase()],
+          rowId: String(raw.id || '').trim(),
+          createdAt: String(raw.createdAt || new Date().toISOString()),
+          updatedAt: String(raw.updatedAt || raw.createdAt || new Date().toISOString()),
+        };
+      };
+
+      const rawFollowersArr = Array.isArray(rootData.followers)
+        ? rootData.followers
+        : Array.isArray(data.followers)
+          ? data.followers
+          : Array.isArray(userObj.followers)
+            ? userObj.followers
+            : Array.isArray(profileObj.followers)
+              ? profileObj.followers
+              : null;
+      const rawFollowingArr = Array.isArray(rootData.following)
+        ? rootData.following
+        : Array.isArray(data.following)
+          ? data.following
+          : Array.isArray(userObj.following)
+            ? userObj.following
+            : Array.isArray(profileObj.following)
+              ? profileObj.following
+              : null;
+      const hasFollowLists = Boolean(rawFollowersArr !== null || rawFollowingArr !== null);
+
+      const parsedFollowersCount = Number(
+        userObj.followersCount ?? profileObj.followersCount ?? rootData.followersCount ?? data.followersCount ?? 0,
+      );
+      const parsedFollowingCount = Number(
+        userObj.followingCount ?? profileObj.followingCount ?? rootData.followingCount ?? data.followingCount ?? 0,
+      );
+
+      let followerSeedList: any[] = Array.isArray(rawFollowersArr) ? rawFollowersArr : [];
+      if (followerSeedList.length === 0 && parsedFollowersCount > 0) {
+        const rawNotifs = Array.isArray(rootData.notifications)
+          ? rootData.notifications
+          : Array.isArray(data.notifications)
+            ? data.notifications
+            : [];
+        const followNotifs = rawNotifs.filter(
+          (n: any) => String(n?.type || '').toLowerCase() === 'follow',
+        );
+        if (followNotifs.length > 0) {
+          followerSeedList = followNotifs.slice(0, parsedFollowersCount);
+        }
+      }
+
+      const normalizedFollowers = followerSeedList
+        .map((item: any) => {
+          const actor = normalizeFollowActor(item, 'follower');
+          if (!actor) return null;
+          return {
+            id: actor.rowId || `${actor.aliases[0]}__${ownerAliases[0] || ownerHandle.replace(/^@+/, '').toLowerCase()}`,
+            followerId: actor.canonicalHandle,
+            followerUserId: actor.canonicalHandle,
+            followerName: actor.displayName,
+            followerPic: actor.avatar,
+            followerEmail: actor.email,
+            followerUid: actor.uid,
+            followerVerified: actor.verified,
+            followerAliases: actor.aliases,
+            followeeId: ownerHandle,
+            followeeBackendId: resolvedId || undefined,
+            followeeEmail: ownerEmail,
+            followeeName: ownerName,
+            followeePic: finalAvatar,
+            followeeVerified: resolvedVerified,
+            followeeAliases: ownerAliases,
+            createdAt: actor.createdAt,
+            updatedAt: actor.updatedAt,
+            source: 'mastibase',
+          };
+        })
+        .filter(Boolean);
+
+      const normalizedFollowing = (Array.isArray(rawFollowingArr) ? rawFollowingArr : [])
+        .map((item: any) => {
+          const target = normalizeFollowActor(item, 'followee');
+          if (!target) return null;
+          return {
+            id: target.rowId || `${ownerAliases[0] || ownerHandle.replace(/^@+/, '').toLowerCase()}__${target.aliases[0]}`,
+            followerId: ownerHandle,
+            followerUserId: ownerHandle,
+            followerName: ownerName,
+            followerPic: finalAvatar,
+            followerEmail: ownerEmail,
+            followerUid: resolvedId || undefined,
+            followerVerified: resolvedVerified,
+            followerAliases: ownerAliases,
+            followeeId: target.canonicalHandle,
+            followeeBackendId: target.uid,
+            followeeEmail: target.email,
+            followeeName: target.displayName,
+            followeePic: target.avatar,
+            followeeVerified: target.verified,
+            followeeAliases: target.aliases,
+            createdAt: target.createdAt,
+            updatedAt: target.updatedAt,
+            source: 'mastibase',
+          };
+        })
+        .filter(Boolean);
+
       const resolvedProfile = {
         id: isAdminProfile ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : (resolvedId || resolvedEmail || cleanIdentifier),
         mastiBaseUserId: isAdminProfile ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : (resolvedId || undefined),
         email: isAdminProfile ? MASTER_CREATOR_ADMIN_EMAIL : (resolvedEmail || undefined),
-        userId: isAdminProfile
-          ? MASTER_CREATOR_ADMIN_HANDLE
-          : (rawUsername ? `@${rawUsername.replace(/^@+/, '')}` : (resolvedEmail || cleanIdentifier)),
+        userId: ownerHandle,
         username: isAdminProfile ? MASTER_CREATOR_ADMIN_USERNAME : rawUsername,
         userName: isAdminProfile
           ? MASTER_CREATOR_ADMIN_HANDLE
           : (rawUsername ? `@${rawUsername.replace(/^@+/, '')}` : ''),
-        name: isAdminProfile ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (rawName || 'Masti Creator'),
+        name: ownerName,
         bio: finalBio,
-        followersCount: Number(userObj.followersCount ?? profileObj.followersCount ?? rootData.followersCount ?? data.followersCount ?? 0),
-        followingCount: Number(userObj.followingCount ?? profileObj.followingCount ?? rootData.followingCount ?? data.followingCount ?? 0),
+        followersCount: parsedFollowersCount,
+        followingCount: parsedFollowingCount,
+        followers: normalizedFollowers,
+        following: normalizedFollowing,
+        hasFollowLists,
         likesCount: Number(userObj.totalLikesReceived ?? profileObj.totalLikesReceived ?? rootData.totalLikes ?? data.totalLikes ?? 0),
         totalUploads: Number(userObj.totalUploads ?? profileObj.totalUploads ?? rootData.totalUploads ?? data.totalUploads ?? 0),
         likedMediaIds: Array.isArray(data.likedMediaIds)
@@ -2848,6 +3156,9 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
       ...fallbackAdmin,
       followersCount: Number(fallbackAdmin.followersCount ?? 0),
       followingCount: Number(fallbackAdmin.followingCount ?? 0),
+      followers: [],
+      following: [],
+      hasFollowLists: false,
       likesCount: Number(fallbackAdmin.likesCount ?? 0),
       monetization: null,
       monetizationEnabled: true,
@@ -2864,6 +3175,9 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
     bio: '',
     followersCount: 0,
     followingCount: 0,
+    followers: [],
+    following: [],
+    hasFollowLists: false,
     likesCount: 0,
     isVerified: false,
     avatarUrl: '',

@@ -93,6 +93,19 @@ import {
   useAppLanguage,
 } from '../lib/i18n';
 
+const OFFICIAL_PRIVACY_POLICY_URL = 'https://masti-video.vercel.app/privacy-policy';
+
+const openOfficialPrivacyPolicy = () => {
+  try {
+    const nativeBridge =
+      typeof window !== 'undefined' ? (window as any).AndroidBridge : undefined;
+    if (nativeBridge && typeof nativeBridge.openExternalUrl === 'function') {
+      if (nativeBridge.openExternalUrl(OFFICIAL_PRIVACY_POLICY_URL)) return;
+    }
+  } catch {}
+  void Linking.openURL(OFFICIAL_PRIVACY_POLICY_URL).catch(() => {});
+};
+
 const blockDocId = (blockerId: string, blockedId: string) =>
   `${encodeURIComponent(blockerId)}__${encodeURIComponent(blockedId)}`;
 
@@ -3071,6 +3084,19 @@ export default function SettingsScreen() {
             </View>
             <View style={styles.dividerFull} />
             <TouchableOpacity
+              style={[styles.toggleRow, { paddingVertical: 14 }]}
+              onPress={openOfficialPrivacyPolicy}
+              activeOpacity={0.75}
+            >
+              <View style={{ flex: 1, paddingRight: 10 }}>
+                <Text style={styles.toggleLabel}>Privacy Policy</Text>
+                <Text style={[styles.toggleSub, { color: '#38bdf8' }]} numberOfLines={1}>
+                  {OFFICIAL_PRIVACY_POLICY_URL}
+                </Text>
+              </View>
+              <Ionicons name="open-outline" size={18} color="#38bdf8" />
+            </TouchableOpacity>
+            <TouchableOpacity
               style={styles.modalSaveBtn}
               onPress={() => {
                 setPrivacyModal(false);
@@ -3898,10 +3924,15 @@ export default function SettingsScreen() {
                 resizeMode="contain"
               />
               <Text style={styles.aboutAppName}>Masti Video</Text>
-              <Text style={styles.aboutVersion}>Version 1.0.0</Text>
+              <Text style={styles.aboutVersion}>Version 1.0.1</Text>
             </View>
             {[
-              { key: 'privacy' as const, label: 'Privacy Policy', icon: 'shield-outline' as const },
+              {
+                key: 'privacy' as const,
+                label: 'Privacy Policy',
+                sub: OFFICIAL_PRIVACY_POLICY_URL,
+                icon: 'shield-outline' as const,
+              },
               { key: 'terms' as const, label: 'Terms of Service', icon: 'document-outline' as const },
               { key: 'licenses' as const, label: 'Licenses', icon: 'code-slash-outline' as const },
             ].map((opt, i, arr) => (
@@ -3916,7 +3947,14 @@ export default function SettingsScreen() {
                 <View style={[styles.listIconBox, { backgroundColor: '#2e1065' }]}>
                   <Ionicons name={opt.icon} size={18} color="#fff" />
                 </View>
-                <Text style={[styles.listLabel, { flex: 1 }]}>{opt.label}</Text>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.listLabel}>{opt.label}</Text>
+                  {'sub' in opt && opt.sub ? (
+                    <Text style={[styles.listSub, { color: '#38bdf8' }]} numberOfLines={1}>
+                      {opt.sub}
+                    </Text>
+                  ) : null}
+                </View>
                 <Ionicons name="chevron-forward" size={16} color="#555" />
               </TouchableOpacity>
             ))}
@@ -3953,6 +3991,31 @@ export default function SettingsScreen() {
                   <Text style={styles.modalSub}>
                     Effective Date: November 2026 · Masti Video (com.mastivideo.app)
                   </Text>
+                  <TouchableOpacity
+                    onPress={openOfficialPrivacyPolicy}
+                    activeOpacity={0.8}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      backgroundColor: 'rgba(56,189,248,0.12)',
+                      borderWidth: 1,
+                      borderColor: 'rgba(56,189,248,0.35)',
+                      borderRadius: 12,
+                      paddingHorizontal: 14,
+                      paddingVertical: 12,
+                    }}
+                  >
+                    <View style={{ flex: 1, paddingRight: 10 }}>
+                      <Text style={{ color: '#fff', fontSize: 13, fontWeight: '700' }}>
+                        Official Privacy Policy Link
+                      </Text>
+                      <Text style={{ color: '#38bdf8', fontSize: 13, marginTop: 2 }} numberOfLines={2}>
+                        {OFFICIAL_PRIVACY_POLICY_URL}
+                      </Text>
+                    </View>
+                    <Ionicons name="open-outline" size={20} color="#38bdf8" />
+                  </TouchableOpacity>
                   <Text style={{ color: '#e4e4e7', fontSize: 14, lineHeight: 22 }}>
                     Masti Video respects your privacy. We collect only the information needed to provide account login (Email/Phone OTP), creator profiles (name, username, bio, profile photo), short-video feeds, direct chat, and safety moderation.
                   </Text>
@@ -3974,7 +4037,7 @@ export default function SettingsScreen() {
                     Account Deletion &amp; Contact
                   </Text>
                   <Text style={{ color: '#d4d4d8', fontSize: 14, lineHeight: 21 }}>
-                    You can permanently delete your account inside Settings → Delete Account. For privacy requests, contact rajkalikumar8789@gmail.com or Help &amp; Support → Chat with Support.
+                    You can permanently delete your account inside Settings → Delete Account. For privacy requests, contact rajkalikumar8789@gmail.com, visit {OFFICIAL_PRIVACY_POLICY_URL}, or open Help &amp; Support → Chat with Support.
                   </Text>
                 </View>
               )}

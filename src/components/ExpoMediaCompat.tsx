@@ -33,10 +33,18 @@ export const Video = forwardRef<any, any>((props, ref) => {
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const uri = typeof props.source === 'string' ? props.source : props.source?.uri;
   const fixingInfinityDurRef = useRef(false);
+  const unmountedRef = useRef(false);
   const statusCallbackRef = useRef(props.onPlaybackStatusUpdate);
   statusCallbackRef.current = props.onPlaybackStatusUpdate;
 
   ensureWebVideoStyle();
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   useEffect(() => {
     fixingInfinityDurRef.current = false;
@@ -126,12 +134,12 @@ export const Video = forwardRef<any, any>((props, ref) => {
 
   useEffect(() => {
     return () => {
+      unmountedRef.current = true;
       const el = videoElRef.current;
       if (el) {
         try {
           el.pause();
           el.removeAttribute('src');
-          el.load();
         } catch {}
       }
     };
@@ -319,7 +327,13 @@ export const Video = forwardRef<any, any>((props, ref) => {
           }}
           onPause={() => emitStatusUpdate(false)}
           onWaiting={() => emitStatusUpdate(true)}
-          onError={(e) => props.onError?.(e)}
+          onError={(e) => {
+            if (unmountedRef.current || !uri) return;
+            const el = videoElRef.current;
+            if (!el || !el.getAttribute('src')) return;
+            if (el.error && el.error.code === 1) return;
+            props.onError?.(e);
+          }}
           onLoadStart={() => props.onLoadStart?.()}
           onEnded={handleEnded}
           style={{

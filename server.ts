@@ -3939,6 +3939,7 @@ app.get('/privacy-policy', (_req: Request, res: Response) => {
 <body>
   <h1>Privacy Policy</h1>
   <p class="muted">Effective Date: November 2026 &middot; App: Masti Video (com.mastivideo.app)</p>
+  <p>Official Privacy Policy URL: <a href="https://masti-video.vercel.app/privacy-policy" target="_blank" rel="noopener noreferrer">https://masti-video.vercel.app/privacy-policy</a></p>
   <p>Masti Video ("we", "our", "us") respects your privacy and is committed to protecting your personal information. This Privacy Policy explains how we collect, use, store, and delete data when you use the Masti Video mobile application and web service.</p>
   <h2>1. Information We Collect</h2>
   <ul>
@@ -3954,7 +3955,7 @@ app.get('/privacy-policy', (_req: Request, res: Response) => {
   <h2>4. Account &amp; Data Deletion</h2>
   <p>You can permanently delete your account directly inside the app under <strong>Settings &rarr; Delete Account</strong>. Upon confirmation, your authentication credentials and local session data are removed immediately.</p>
   <h2>5. Contact Us</h2>
-  <p>For privacy inquiries or data removal requests, contact our support team inside the app via <strong>Settings &rarr; Help &amp; Support &rarr; Chat with Support</strong> or email <strong>rajkalikumar8789@gmail.com</strong>.</p>
+  <p>For privacy inquiries or data removal requests, contact our support team inside the app via <strong>Settings &rarr; Help &amp; Support &rarr; Chat with Support</strong>, visit <a href="https://masti-video.vercel.app/privacy-policy" target="_blank" rel="noopener noreferrer">https://masti-video.vercel.app/privacy-policy</a>, or email <strong>rajkalikumar8789@gmail.com</strong>.</p>
 </body>
 </html>`);
 });

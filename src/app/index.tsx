@@ -67,6 +67,7 @@ import { db, collection, addDoc, onSnapshot, query, orderBy, serverTimestamp, wh
 import { getMastiAudios, uploadEditedVideoToMastiBash, uploadProfileImageToMastiBash, uploadThumbnailToMastiBash, uploadVideoToMastiBash } from '../lib/mastiBash';
 import {
   commentOnMastiBaseVideo,
+  checkMastiBaseReachable,
   deleteMastiBaseVideo,
   getMastiBaseFeed,
   getCachedMastiBaseFeedSync,
@@ -128,6 +129,7 @@ import {
   hydrateFollowsIntoLocalStore,
   migrateFollowOwnerIdentity,
   migrateLocalFollowsToServer,
+  reconcileMastiBaseFollowsInLocalStore,
   reconcileServerFollowsInLocalStore,
   sanitizeLocalFollowsCollection,
   syncServerFollow,
@@ -890,7 +892,7 @@ const FeedLoadingPlaceholder = () => {
   }, [pulse]);
 
   return (
-    <View style={styles.feedBlankLoading}>
+    <View style={styles.feedBlankLoading} pointerEvents="none">
       <Animated.View style={[styles.feedLoadingPulseLayer, { opacity: pulse }]}>
         <View style={[styles.rightActions, { bottom: 100 + insets.bottom, right: 10 }]}>
           <View style={[styles.profileCircle, styles.feedLoadingProfileCircle]}>
@@ -1039,7 +1041,10 @@ const dedupeFollowDocs = (
     const data = typeof docSnap?.data === 'function' ? docSnap.data() : docSnap;
     if (!data || typeof data !== 'object') return;
 
-    const followerKeys = Array.from(
+    const isAnonFollowKey = (k: string) =>
+      !k || k === 'usr_anonymous' || k === 'anonymous' || k === 'guest' || k === 'user' || k === 'creator';
+
+    const rawFollowerKeys = Array.from(
       new Set(
         [
           data.followerUserId,
@@ -1049,10 +1054,18 @@ const dedupeFollowDocs = (
           ...(Array.isArray(data.followerAliases) ? data.followerAliases : []),
         ]
           .map(normalizedIdentity)
-          .filter(Boolean),
+          .filter((k) => Boolean(k) && !isAnonFollowKey(k)),
       ),
     );
-    const followeeKeys = Array.from(
+    const fallbackFollowerKey = normalizedIdentity(
+      !isGenericFollowDisplay(data.followerName) ? data.followerName : (data.id || docId),
+    );
+    const followerKeys =
+      rawFollowerKeys.length > 0
+        ? rawFollowerKeys
+        : (fallbackFollowerKey && !isAnonFollowKey(fallbackFollowerKey) ? [fallbackFollowerKey] : []);
+
+    const rawFolloweeKeys = Array.from(
       new Set(
         [
           data.followeeId,
@@ -1061,9 +1074,16 @@ const dedupeFollowDocs = (
           ...(Array.isArray(data.followeeAliases) ? data.followeeAliases : []),
         ]
           .map(normalizedIdentity)
-          .filter(Boolean),
+          .filter((k) => Boolean(k) && !isAnonFollowKey(k)),
       ),
     );
+    const fallbackFolloweeKey = normalizedIdentity(
+      !isGenericFollowDisplay(data.followeeName) ? data.followeeName : (data.id || docId),
+    );
+    const followeeKeys =
+      rawFolloweeKeys.length > 0
+        ? rawFolloweeKeys
+        : (fallbackFolloweeKey && !isAnonFollowKey(fallbackFolloweeKey) ? [fallbackFolloweeKey] : []);
 
     const isSelfFollow =
       followerKeys.some((fk) => followeeKeys.includes(fk)) ||
@@ -4034,6 +4054,8 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const feedVideoEverReadyRef = useRef<Record<string, boolean>>({});
   const feedVideoLoadStartedAtRef = useRef<Record<string, number>>({});
   const feedVideoReadyTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const feedVideoAutoRetriedRef = useRef<Record<string, boolean>>({});
+  const feedVideoAutoRetryTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const feedInitialLoadingRef = useRef(true);
   const offlineGraceTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
@@ -4176,23 +4198,55 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         } catch {}
       }
 
+      await reconcileMastiBaseFollowsInLocalStore(
+        db,
+        [
+          accountId,
+          effectiveEmail,
+          effectiveBackendUserId,
+          resolvedMastiId,
+          effectiveHandle,
+          userId,
+          profile.username,
+          profile.userId,
+          profile.mastiBaseUserId,
+          profile.id,
+          profile.email,
+          ...knownHandlesRef.current,
+        ].filter(Boolean) as string[],
+        profile,
+        explicitUnfollowedKeysRef.current,
+      );
+
       const followersCount = mastiBaseCount(profile.followersCount);
       const followingCount = mastiBaseCount(profile.followingCount);
+      const hydratedMastiFollowersCount = profile.hasFollowLists
+        ? (Array.isArray(profile.followers) ? profile.followers.length : 0)
+        : (followersCount ?? 0);
+      const hydratedMastiFollowingCount = profile.hasFollowLists
+        ? (Array.isArray(profile.following) ? profile.following.length : 0)
+        : (followingCount ?? 0);
       if (
         followersCount !== undefined &&
         followersCount !== 1420 &&
         followersCount !== 1421
       ) {
-        remoteMastiBaseFollowCountsRef.current.followers = Math.max(0, followersCount);
-        const mergedFollowers = Math.max(liveOwnFollowCountsRef.current.followers, followersCount);
+        remoteMastiBaseFollowCountsRef.current.followers = Math.max(0, hydratedMastiFollowersCount);
+        const mergedFollowers = Math.max(
+          liveOwnFollowCountsRef.current.followers,
+          remoteMastiBaseFollowCountsRef.current.followers,
+        );
         setOwnFollowers((prev) => (prev === mergedFollowers ? prev : mergedFollowers));
       }
       if (
         followingCount !== undefined &&
         followingCount !== 156
       ) {
-        remoteMastiBaseFollowCountsRef.current.following = Math.max(0, followingCount);
-        const mergedFollowing = Math.max(liveOwnFollowCountsRef.current.following, followingCount);
+        remoteMastiBaseFollowCountsRef.current.following = Math.max(0, hydratedMastiFollowingCount);
+        const mergedFollowing = Math.max(
+          liveOwnFollowCountsRef.current.following,
+          remoteMastiBaseFollowCountsRef.current.following,
+        );
         setOwnFollowingCount((prev) => (prev === mergedFollowing ? prev : mergedFollowing));
       }
       if (Array.isArray(profile.likedMediaIds) && profile.likedMediaIds.length > 0) {
@@ -5527,18 +5581,35 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
             return null;
           })
         : Promise.resolve(null);
-      const feedResult = await getMastiBaseFeed(1, 100, viewerId);
-      const cameFromCache = Boolean((feedResult as any)?.fromCache);
-      const fetchedVideos: any[] = Array.isArray(feedResult)
+      let feedResult = await getMastiBaseFeed(1, 100, viewerId);
+      let cameFromCache = Boolean((feedResult as any)?.fromCache);
+      let fetchedVideos: any[] = Array.isArray(feedResult)
         ? feedResult
         : (Array.isArray((feedResult as any)?.videos) ? (feedResult as any).videos : []);
       if (cameFromCache) {
-        feedConnectivityRef.current = 'offline';
-        setFeedConnectivity('offline');
         if (fetchedVideos.length > 0) {
           setBackendVideos(fetchedVideos);
         }
-        return { isError: true };
+        const browserOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+        const reachable = browserOnline ? await checkMastiBaseReachable() : false;
+        if (reachable) {
+          feedConnectivityRef.current = 'online';
+          setFeedConnectivity('online');
+          const retryResult = await getMastiBaseFeed(1, 100, viewerId);
+          if (retryResult && !(retryResult as any)?.fromCache) {
+            feedResult = retryResult;
+            cameFromCache = false;
+            fetchedVideos = Array.isArray(retryResult)
+              ? retryResult
+              : (Array.isArray((retryResult as any)?.videos) ? (retryResult as any).videos : []);
+          } else {
+            return { isError: true };
+          }
+        } else {
+          feedConnectivityRef.current = 'offline';
+          setFeedConnectivity('offline');
+          return { isError: true };
+        }
       }
       liveFeedLoadedRef.current = true;
       setIsLiveFeedLoaded(true);
@@ -5724,9 +5795,16 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       }
       return { isError: false };
     } catch (error) {
-      feedConnectivityRef.current = 'offline';
-      setFeedConnectivity('offline');
-      setFeedLoadError('Videos could not be loaded');
+      const browserOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const reachable = browserOnline ? await checkMastiBaseReachable() : false;
+      if (reachable) {
+        feedConnectivityRef.current = 'online';
+        setFeedConnectivity('online');
+      } else {
+        feedConnectivityRef.current = 'offline';
+        setFeedConnectivity('offline');
+        setFeedLoadError('Videos could not be loaded');
+      }
       return { isError: true, error };
     }
   }, []);
@@ -5756,6 +5834,9 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const scheduleFeedVideoReady = useCallback((videoId: string) => {
     if (feedVideoEverReadyRef.current[videoId]) {
       if (liveFeedLoadedRef.current) finishInitialFeedLoading();
+      setFeedVideoStates((prev) => (
+        prev[videoId] === 'ready' ? prev : { ...prev, [videoId]: 'ready' }
+      ));
       return;
     }
 
@@ -5793,7 +5874,35 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     return () => {
       Object.values(feedVideoReadyTimersRef.current).forEach((timer) => clearTimeout(timer));
       feedVideoReadyTimersRef.current = {};
+      Object.values(feedVideoAutoRetryTimersRef.current).forEach((timer) => clearTimeout(timer));
+      feedVideoAutoRetryTimersRef.current = {};
     };
+  }, []);
+
+  const resetErroredFeedVideos = useCallback(() => {
+    setFeedVideoStates((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      Object.keys(next).forEach((id) => {
+        if (next[id] === 'error') {
+          next[id] = 'loading';
+          feedVideoAutoRetriedRef.current[id] = false;
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+    setFeedVideoRetryKeys((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      Object.keys(feedVideoAutoRetriedRef.current).forEach((id) => {
+        if (!feedVideoEverReadyRef.current[id]) {
+          next[id] = (next[id] || 0) + 1;
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
   }, []);
 
   // A small connectivity probe makes the app react to mobile data/Wi-Fi
@@ -5807,12 +5916,16 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         setFeedConnectivity('offline');
         return;
       }
-      const viewerId = appAuth.currentUser?.email?.trim().toLowerCase() || appAuth.currentUser?.uid || undefined;
-      const feed = await getMastiBaseFeed(1, 100, viewerId);
-      if (feed && !feed.fromCache && feed.fromLiveNetwork) {
+      const reachable = await checkMastiBaseReachable();
+      if (reachable) {
+        const wasOffline = feedConnectivityRef.current === 'offline';
         feedConnectivityRef.current = 'online';
         setFeedConnectivity('online');
-        if (!liveFeedLoadedRef.current) {
+        setFeedLoadError(null);
+        if (wasOffline) {
+          resetErroredFeedVideos();
+        }
+        if (!liveFeedLoadedRef.current || wasOffline) {
           void refetchBackendVideos();
         }
       } else {
@@ -5820,14 +5933,17 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         setFeedConnectivity('offline');
       }
     } catch {
-      feedConnectivityRef.current = 'offline';
-      setFeedConnectivity('offline');
+      const browserOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (!browserOnline) {
+        feedConnectivityRef.current = 'offline';
+        setFeedConnectivity('offline');
+      }
     } finally {
       feedConnectivityProbeRef.current = false;
     }
-  }, [refetchBackendVideos]);
+  }, [refetchBackendVideos, resetErroredFeedVideos]);
 
-  // ✅ On mount: load live feed, react immediately to online/offline events, and poll every 30s
+  // ✅ On mount: load live feed, react immediately to online/offline events, and poll cleanly
   useEffect(() => {
     const initialStatus =
       typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'online';
@@ -5839,34 +5955,58 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       feedConnectivityRef.current = 'online';
       setFeedConnectivity('online');
       setFeedLoadError(null);
+      resetErroredFeedVideos();
       void refetchBackendVideos();
     };
     const handleOffline = () => {
       feedConnectivityRef.current = 'offline';
       setFeedConnectivity('offline');
     };
+    const handleForegroundResume = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine) {
+        void probeFeedConnectivity();
+      }
+    };
     if (typeof window !== 'undefined') {
       window.addEventListener('online', handleOnline);
       window.addEventListener('offline', handleOffline);
+      window.addEventListener('focus', handleForegroundResume);
     }
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        handleForegroundResume();
+      }
+    });
 
     // Auto-poll every 30 seconds so the live feed stays current.
     const pollInterval = setInterval(() => {
       refetchBackendVideos();
     }, 30000);
     // Connectivity checks should not compete with video playback on mobile
-    // data. The feed itself is refreshed separately every 30 seconds.
+    // data. Run a lightweight reachability check every 15s (or 4s while offline
+    // / waiting for initial feed so reconnection is nearly instant).
     const connectivityInterval = setInterval(() => {
       probeFeedConnectivity();
     }, 15000);
+    const fastRecoveryInterval = setInterval(() => {
+      if (
+        (feedConnectivityRef.current === 'offline' || !liveFeedLoadedRef.current) &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        void probeFeedConnectivity();
+      }
+    }, 4000);
 
     return () => {
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
         window.removeEventListener('offline', handleOffline);
+        window.removeEventListener('focus', handleForegroundResume);
       }
+      appStateSub?.remove?.();
       clearInterval(pollInterval);
       clearInterval(connectivityInterval);
+      clearInterval(fastRecoveryInterval);
       Object.values(offlineGraceTimersRef.current).forEach(clearTimeout);
       offlineGraceTimersRef.current = {};
     };
@@ -8831,7 +8971,6 @@ const forYouPlaybackVideos = useMemo(() => {
 useEffect(() => {
   if (!isFeedInitialLoading || !isLiveFeedLoaded) return;
   if (forYouPlaybackVideos.length === 0) {
-    finishInitialFeedLoading();
     return;
   }
   const activeFirst = forYouPlaybackVideos[currentVideoIndex] || forYouPlaybackVideos[0];
@@ -10045,9 +10184,7 @@ useEffect(() => {
         const dedupedSavedFollowers = Array.from(dedupedSavedFollowersMap.values());
         const restoredFollowers = Array.isArray(rawSavedFollowers)
           ? dedupedSavedFollowers.length
-          : (typeof value('followersCount', undefined) === 'number'
-              ? value('followersCount', 0)
-              : (saved.ownFollowers ?? 0));
+          : 0;
         const cleanRestoredFollowers = (restoredFollowers === 1420 || restoredFollowers === 1421) ? 0 : restoredFollowers;
         liveOwnFollowCountsRef.current.followers = cleanRestoredFollowers;
         setOwnFollowers(cleanRestoredFollowers);
@@ -10340,24 +10477,54 @@ useEffect(() => {
                   setFacebook(effectiveSocial.facebook);
                 }
 
+                await reconcileMastiBaseFollowsInLocalStore(
+                  db,
+                  [
+                    accountId,
+                    effectiveSyncEmail,
+                    persistedMastiBaseUserId,
+                    resolvedRemoteId,
+                    effectiveHandle,
+                    remoteProfile.username,
+                    remoteProfile.userId,
+                    remoteProfile.email,
+                    ...restoredPreviousHandles,
+                    ...(isMasterAdmin ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
+                  ].filter(Boolean) as string[],
+                  remoteProfile,
+                  explicitUnfollowedKeysRef.current,
+                );
+
                 const remoteFollowersCount = mastiBaseCount(remoteProfile.followersCount);
+                const hydratedRemoteFollowersCount = remoteProfile.hasFollowLists
+                  ? (Array.isArray(remoteProfile.followers) ? remoteProfile.followers.length : 0)
+                  : (remoteFollowersCount ?? 0);
                 if (
                   remoteFollowersCount !== undefined &&
                   remoteFollowersCount !== 1420 &&
                   remoteFollowersCount !== 1421
                 ) {
-                  remoteMastiBaseFollowCountsRef.current.followers = Math.max(0, remoteFollowersCount);
-                  const mergedFollowers = Math.max(liveOwnFollowCountsRef.current.followers, remoteFollowersCount);
+                  remoteMastiBaseFollowCountsRef.current.followers = Math.max(0, hydratedRemoteFollowersCount);
+                  const mergedFollowers = Math.max(
+                    liveOwnFollowCountsRef.current.followers,
+                    remoteMastiBaseFollowCountsRef.current.followers,
+                  );
                   liveOwnFollowCountsRef.current.followers = mergedFollowers;
                   setOwnFollowers(mergedFollowers);
                 }
                 const remoteFollowingCount = mastiBaseCount(remoteProfile.followingCount);
+                const hydratedRemoteFollowingCount = remoteProfile.hasFollowLists
+                  ? (Array.isArray(remoteProfile.following) ? remoteProfile.following.length : 0)
+                  : (remoteFollowingCount ?? 0);
                 if (
                   remoteFollowingCount !== undefined &&
                   remoteFollowingCount !== 156
                 ) {
-                  remoteMastiBaseFollowCountsRef.current.following = Math.max(0, remoteFollowingCount);
-                  const mergedFollowing = Math.max(liveOwnFollowCountsRef.current.following, remoteFollowingCount);
+                  remoteMastiBaseFollowCountsRef.current.following = Math.max(0, hydratedRemoteFollowingCount);
+                  const mergedFollowing = Math.max(
+                    liveOwnFollowCountsRef.current.following,
+                    remoteMastiBaseFollowCountsRef.current.following,
+                  );
                   liveOwnFollowCountsRef.current.following = mergedFollowing;
                   setOwnFollowingCount(mergedFollowing);
                 }
@@ -10635,7 +10802,7 @@ useEffect(() => {
         records.length,
         remoteMastiBaseFollowCountsRef.current.followers,
       );
-      liveOwnFollowCountsRef.current.followers = effectiveFollowersCount;
+      liveOwnFollowCountsRef.current.followers = records.length;
       setOwnFollowers((prev) => (prev === effectiveFollowersCount ? prev : effectiveFollowersCount));
       const nextSig = followRecordsSignature(records);
       setFollowersList((prev) => (followRecordsSignature(prev) === nextSig ? prev : records));
@@ -10722,7 +10889,7 @@ useEffect(() => {
         nextFollowing.length,
         remoteMastiBaseFollowCountsRef.current.following,
       );
-      liveOwnFollowCountsRef.current.following = effectiveFollowingCount;
+      liveOwnFollowCountsRef.current.following = nextFollowing.length;
       setFollowingUserAliases((prev) => (sameStringArray(prev, safeAliases) ? prev : safeAliases));
       setFollowingUsers((prev) => (sameStringArray(prev, nextFollowing) ? prev : nextFollowing));
       setOwnFollowingCount((prev) => (prev === effectiveFollowingCount ? prev : effectiveFollowingCount));
@@ -10850,6 +11017,21 @@ useEffect(() => {
         });
       }
 
+      await reconcileMastiBaseFollowsInLocalStore(
+        db,
+        [
+          ...selectedProfileLookupCandidates,
+          remoteProfile.id,
+          remoteProfile.mastiBaseUserId,
+          remoteProfile.email,
+          remoteProfile.username,
+          remoteProfile.userId,
+          ...(isMasterAdminProfile ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
+        ].filter(Boolean) as string[],
+        remoteProfile,
+      );
+      if (isCancelled?.()) return;
+
       setSelectedUser((current: any) => {
         if (!current) return current;
         const currentIdentities = getVideoOwnerIdentities(current);
@@ -10898,24 +11080,16 @@ useEffect(() => {
             remoteProfile.id ||
             current.mastiBaseUserId ||
             current.backendUserId;
-        const nextFollowers =
-          remoteProfile.followersCount ??
-          current.followers ??
-          current.followersCount ??
-          currentProfile.followersCount;
-        const nextFollowersCount =
-          remoteProfile.followersCount ??
-          current.followersCount ??
-          currentProfile.followersCount;
-        const nextFollowing =
-          remoteProfile.followingCount ??
-          current.following ??
-          current.followingCount ??
-          currentProfile.followingCount;
-        const nextFollowingCount =
-          remoteProfile.followingCount ??
-          current.followingCount ??
-          currentProfile.followingCount;
+        const hydratedRemoteFollowerLen = remoteProfile.hasFollowLists
+          ? (Array.isArray(remoteProfile.followers) ? remoteProfile.followers.length : 0)
+          : (remoteProfile.followersCount ?? current.followers ?? current.followersCount ?? currentProfile.followersCount ?? 0);
+        const hydratedRemoteFollowingLen = remoteProfile.hasFollowLists
+          ? (Array.isArray(remoteProfile.following) ? remoteProfile.following.length : 0)
+          : (remoteProfile.followingCount ?? current.following ?? current.followingCount ?? currentProfile.followingCount ?? 0);
+        const nextFollowers = hydratedRemoteFollowerLen;
+        const nextFollowersCount = hydratedRemoteFollowerLen;
+        const nextFollowing = hydratedRemoteFollowingLen;
+        const nextFollowingCount = hydratedRemoteFollowingLen;
         const nextInstagram =
           remoteSocialLinks.instagram ||
           current.instagram ||
@@ -11126,8 +11300,15 @@ useEffect(() => {
       const liveRemoteFollowing = Number(
         selectedUserRef.current?.followingCount ?? selectedUserRef.current?.following ?? remoteBaselineFollowing,
       ) || 0;
-      followers = Math.max(dedupedFollowers.records.length, liveRemoteFollowers);
-      following = Math.max(dedupedFollowing.records.length, liveRemoteFollowing);
+      const remoteHasLists = Boolean(
+        selectedUserRef.current?.profile?.hasFollowLists ?? selectedUserRef.current?.hasFollowLists,
+      );
+      followers = remoteHasLists
+        ? dedupedFollowers.records.length
+        : Math.max(dedupedFollowers.records.length, liveRemoteFollowers);
+      following = remoteHasLists
+        ? dedupedFollowing.records.length
+        : Math.max(dedupedFollowing.records.length, liveRemoteFollowing);
       const nextFollowerSig = followRecordsSignature(dedupedFollowers.records);
       const nextFollowingSig = followRecordsSignature(dedupedFollowing.records);
       setSelectedProfileFollowersList((prev) =>
@@ -12749,8 +12930,15 @@ useEffect(() => {
       return;
     }
     let cancelled = false;
+    const myFollowIdentitySet = new Set(
+      [userId, ...knownHandlesRef.current, appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId]
+        .map(normalizedIdentity)
+        .filter(Boolean),
+    );
     const isViewingOther = Boolean(
-      selectedUser && normalizedIdentity(selectedUser.user || selectedUser.userId) !== normalizedIdentity(userId),
+      selectedUser &&
+      !(isMasterCreatorAdminIdentity(appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId, userId) && isMasterCreatorAdminRecord(selectedUser)) &&
+      !getVideoOwnerIdentities(selectedUser).some((k) => myFollowIdentitySet.has(k)),
     );
     const hasExistingItems = showFollowers
       ? (isViewingOther ? selectedProfileFollowersList.length > 0 : followersList.length > 0)
@@ -12761,7 +12949,9 @@ useEffect(() => {
 
     Promise.allSettled([
       refreshOwnFollowsRef.current(),
+      refreshOwnMastiBaseStatus(),
       isViewingOther ? refreshSelectedProfileFollowsRef.current() : Promise.resolve(),
+      isViewingOther ? refreshSelectedPublicProfileRef.current() : Promise.resolve(),
     ]).finally(() => {
       if (!cancelled) {
         setFollowersModalLoading(false);
@@ -12775,7 +12965,11 @@ useEffect(() => {
 
     const pollTimer = setInterval(() => {
       void refreshOwnFollowsRef.current();
-      if (isViewingOther) void refreshSelectedProfileFollowsRef.current();
+      void refreshOwnMastiBaseStatus();
+      if (isViewingOther) {
+        void refreshSelectedProfileFollowsRef.current();
+        void refreshSelectedPublicProfileRef.current();
+      }
     }, 15000);
 
     return () => {
@@ -12802,8 +12996,19 @@ useEffect(() => {
       }
     };
 
+    const myModalIdentitySet = new Set(
+      [userId, ...knownHandlesRef.current, appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId]
+        .map(normalizedIdentity)
+        .filter(Boolean),
+    );
+    const isViewingOtherLookup = Boolean(
+      selectedUser &&
+      !(isMasterCreatorAdminIdentity(appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId, userId) && isMasterCreatorAdminRecord(selectedUser)) &&
+      !getVideoOwnerIdentities(selectedUser).some((k) => myModalIdentitySet.has(k)),
+    );
+
     if (showFollowers) {
-      const src = selectedUser && normalizedIdentity(selectedUser.user || selectedUser.userId) !== normalizedIdentity(userId)
+      const src = isViewingOtherLookup
         ? selectedProfileFollowersList
         : followersList;
       src.forEach((f: any) => {
@@ -12811,14 +13016,12 @@ useEffect(() => {
         const rawName = String(f?.followerName || '').trim().toLowerCase();
         const genericName = !rawName || rawName === 'masti creator' || rawName === 'masti user' || normalizedIdentity(rawName) === normalizedIdentity(f?.followerId);
         if (missingAvatar || genericName) {
-          pushCandidate(f?.followerEmail || f?.followerUid || f?.followerUserId || f?.followerId);
+          pushCandidate(f?.followerEmail || f?.followerUid || f?.followerUserId || f?.followerId || f?.followerName);
         }
       });
     }
     if (showFollowing) {
-      const isViewingOther = Boolean(
-        selectedUser && normalizedIdentity(selectedUser.user || selectedUser.userId) !== normalizedIdentity(userId),
-      );
+      const isViewingOther = isViewingOtherLookup;
       if (isViewingOther) {
         selectedProfileFollowingList.forEach((f: any) => {
           const missingAvatar = !f?.followeePic;
@@ -22043,15 +22246,22 @@ const FiltersModal = () => {
       mastiBaseUserId,
       userId,
     );
+    const ownModalIdentitySet = new Set(
+      [userId, ...knownHandlesRef.current, appAuth.currentUser?.uid, appAuth.currentUser?.email, mastiBaseUserId]
+        .map(normalizedIdentity)
+        .filter(Boolean),
+    );
     const isOwn = !selectedUser
       || (isSignedInAdminModal && isMasterCreatorAdminRecord(selectedUser))
-      || normalizedIdentity(selectedUser.user || selectedUser.userId) === normalizedIdentity(userId);
+      || getVideoOwnerIdentities(selectedUser).some((k) => ownModalIdentitySet.has(k));
     const currentUser = (!isOwn && selectedUser)
       ? selectedUser
       : { user: userId, name, followers: ownFollowers, following: ownFollowingCount ?? followingUsers.length };
     const displayUser = videos.find(v => v.user === currentUser.user) || currentUser;
 
     const enrichFollowModalUser = (seed: any) => {
+      const isAnonSeedKey = (k: string) =>
+        !k || k === 'usr_anonymous' || k === 'anonymous' || k === 'guest' || k === 'user' || k === 'creator';
       const candidateKeys = Array.from(
         new Set(
           [
@@ -22065,7 +22275,7 @@ const FiltersModal = () => {
             ...(Array.isArray(seed.aliases) ? seed.aliases : []),
           ]
             .map(normalizedIdentity)
-            .filter(Boolean),
+            .filter((k) => Boolean(k) && !isAnonSeedKey(k)),
         ),
       );
       const matchedVideo = videos.find((v) =>
@@ -22090,15 +22300,21 @@ const FiltersModal = () => {
         matchedDir?.userId,
       );
 
-      const rawHandle = String(
-        hydrated?.userId ||
-          matchedDir?.userId ||
-          matchedVideo?.userId ||
-          matchedVideo?.user ||
-          seed.userId ||
-          seed.user ||
-          '',
-      ).trim();
+      const candidateRawHandles = [
+        hydrated?.userId,
+        matchedDir?.userId,
+        matchedVideo?.userId,
+        matchedVideo?.user,
+        seed.userId,
+        seed.user,
+        seed.name && !/\s/.test(String(seed.name).trim()) ? seed.name : '',
+        seed.name ? String(seed.name).trim().replace(/\s+/g, '') : '',
+      ];
+      const rawHandle =
+        candidateRawHandles
+          .map((h) => String(h ?? '').trim())
+          .find((h) => h && !isAnonSeedKey(normalizedIdentity(h))) ||
+        String(seed.id ?? '').trim();
       const formattedHandle = rawHandle
         ? (rawHandle.startsWith('@') || rawHandle.includes('@') ? rawHandle : `@${rawHandle}`)
         : '@creator';
@@ -22252,7 +22468,7 @@ const FiltersModal = () => {
     );
     const seenModalKeys = new Set<string>();
     const users = rawUsers.filter((u) => {
-      const k = normalizedIdentity(u.userId || u.user || u.id);
+      const k = normalizedIdentity(u.userId || u.user || u.id) || String(u.id || '').trim();
       if (!k || modalOwnerKeys.has(k) || seenModalKeys.has(k)) return false;
       seenModalKeys.add(k);
       return true;
@@ -26020,17 +26236,24 @@ setShowCamera(true);
       }
     };
     const isLocalVideo = useLocalPreview;
+    const isConfirmedOffline =
+      feedConnectivity === 'offline' ||
+      (typeof navigator !== 'undefined' && !navigator.onLine);
     const isOfflineUnstartedRemoteVideo =
-      feedConnectivity === 'offline' &&
+      isConfirmedOffline &&
       !isLocalVideo &&
       !feedVideoStartedRef.current[item.id] &&
-      feedVideoState === 'loading';
-    const displayedFeedVideoState = isOfflineUnstartedRemoteVideo ? 'error' : feedVideoState;
+      (feedVideoState === 'loading' || feedVideoState === 'error');
+    const displayedFeedVideoState = isOfflineUnstartedRemoteVideo
+      ? 'error'
+      : !isConfirmedOffline && !isLiveFeedLoaded
+        ? 'loading'
+        : feedVideoState;
     const shouldShowFeedVideoState =
       isActiveFeedVideo &&
       (displayedFeedVideoState === 'error' ||
         (!activeTab &&
-          feedConnectivity !== 'offline' &&
+          !isConfirmedOffline &&
           (!isLiveFeedLoaded ||
             (displayedFeedVideoState === 'loading' &&
               !feedVideoHasBeenReady &&
@@ -26144,8 +26367,32 @@ setShowCamera(true);
                     setFeedVideoStates((prev) => ({ ...prev, [item.id]: 'loading' }));
                     return;
                   }
+                  const offlineNow =
+                    (typeof navigator !== 'undefined' && !navigator.onLine) ||
+                    feedConnectivityRef.current === 'offline';
+                  if (!offlineNow && !feedVideoAutoRetriedRef.current[item.id]) {
+                    feedVideoAutoRetriedRef.current[item.id] = true;
+                    setFeedVideoStates((prev) => ({ ...prev, [item.id]: 'loading' }));
+                    if (feedVideoAutoRetryTimersRef.current[item.id]) {
+                      clearTimeout(feedVideoAutoRetryTimersRef.current[item.id]);
+                    }
+                    feedVideoAutoRetryTimersRef.current[item.id] = setTimeout(() => {
+                      delete feedVideoAutoRetryTimersRef.current[item.id];
+                      setFeedVideoRetryKeys((prev) => ({
+                        ...prev,
+                        [item.id]: (prev[item.id] || 0) + 1,
+                      }));
+                    }, 450);
+                    void probeFeedConnectivity();
+                    return;
+                  }
+                  if (!offlineNow) {
+                    void probeFeedConnectivity();
+                  }
                   feedVideoEverReadyRef.current[item.id] = false;
-                  finishInitialFeedLoading();
+                  if (offlineNow || liveFeedLoadedRef.current) {
+                    finishInitialFeedLoading();
+                  }
                   setFeedVideoStates((prev) => ({ ...prev, [item.id]: 'error' }));
                 }}
                 onPlaybackStatusUpdate={(status) => {
@@ -26299,9 +26546,9 @@ setShowCamera(true);
             style={styles.feedNetworkState}
             pointerEvents={displayedFeedVideoState === 'error' ? 'auto' : 'none'}
           >
-            {displayedFeedVideoState === 'loading' ? (
+            {displayedFeedVideoState !== 'error' ? (
               <FeedLoadingPlaceholder />
-            ) : (
+            ) : isConfirmedOffline ? (
               <>
                 <Ionicons name="wifi-outline" size={62} color="#777" />
                 <Text style={styles.feedNetworkTitle}>Network error</Text>
@@ -26312,14 +26559,38 @@ setShowCamera(true);
                   style={styles.feedNetworkRefresh}
                   onPress={() => {
                     clearOfflineVideoGraceTimer(item.id);
+                    feedVideoAutoRetriedRef.current[item.id] = false;
                     feedVideoEverReadyRef.current[item.id] = false;
                     setFeedVideoStates((prev) => ({ ...prev, [item.id]: 'loading' }));
                     setFeedVideoRetryKeys((prev) => ({ ...prev, [item.id]: retryKey + 1 }));
-                    refetchBackendVideos();
+                    void probeFeedConnectivity();
+                    void refetchBackendVideos();
                   }}
                   activeOpacity={0.8}
                 >
                   <Text style={styles.feedNetworkRefreshText}>Refresh</Text>
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
+                <Ionicons name="refresh-circle-outline" size={62} color="#777" />
+                <Text style={styles.feedNetworkTitle}>Video unavailable</Text>
+                <Text style={styles.feedNetworkMessage}>
+                  Unable to play this video right now. Tap below to try again.
+                </Text>
+                <TouchableOpacity
+                  style={styles.feedNetworkRefresh}
+                  onPress={() => {
+                    clearOfflineVideoGraceTimer(item.id);
+                    feedVideoAutoRetriedRef.current[item.id] = false;
+                    feedVideoEverReadyRef.current[item.id] = false;
+                    setFeedVideoStates((prev) => ({ ...prev, [item.id]: 'loading' }));
+                    setFeedVideoRetryKeys((prev) => ({ ...prev, [item.id]: retryKey + 1 }));
+                    void refetchBackendVideos();
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Text style={styles.feedNetworkRefreshText}>Retry</Text>
                 </TouchableOpacity>
               </>
             )}
@@ -31279,9 +31550,10 @@ setShowCamera(true);
     !showCamera &&
     !activeTab &&
     feedConnectivity !== 'offline' &&
+    (typeof navigator === 'undefined' || navigator.onLine !== false) &&
     (!isLiveFeedLoaded ||
       forYouPlaybackVideos.length === 0 ||
-      (isFeedInitialLoading && activeFeedVideoState === 'loading'));
+      (isFeedInitialLoading && activeFeedVideoState !== 'ready' && activeFeedVideoState !== 'error'));
   const showFeedProgress =
     !showFeedLoadingPlaceholder &&
     !activeFeedItem?.isSponsoredAd &&
@@ -31800,10 +32072,10 @@ setShowCamera(true);
           </Animated.View>
         </View>
         <PullToRefreshIndicator phase={homePTR.phase} progress={homePTR.progress} top={Math.max(68, insets.top + 56)} />
-        {showFeedLoadingPlaceholder && !activeFeedVideoId && (
+        {showFeedLoadingPlaceholder && (
           <FeedLoadingPlaceholder />
         )}
-        {!activeFeedVideoId && !activeTab && !isProfilePlayback && !showCamera && feedConnectivity === 'offline' && (
+        {!activeFeedVideoId && !activeTab && !isProfilePlayback && !showCamera && (feedConnectivity === 'offline' || (typeof navigator !== 'undefined' && !navigator.onLine)) && (
           <View style={styles.feedNetworkState} pointerEvents="auto">
             <Ionicons name="wifi-outline" size={62} color="#777" />
             <Text style={styles.feedNetworkTitle}>Network error</Text>
@@ -31813,8 +32085,7 @@ setShowCamera(true);
             <TouchableOpacity
               style={styles.feedNetworkRefresh}
               onPress={() => {
-                feedConnectivityRef.current = 'online';
-                setFeedConnectivity('online');
+                void probeFeedConnectivity();
                 void refetchBackendVideos();
               }}
               activeOpacity={0.8}
@@ -31826,7 +32097,7 @@ setShowCamera(true);
         {showFeedLoadingPlaceholder && (
           <View
             pointerEvents="none"
-            style={[styles.feedLoadingTopBars, { zIndex: 30, elevation: 30 }]}
+            style={[styles.feedLoadingTopBars, { top: Math.max(58, insets.top + 18), zIndex: 30, elevation: 30 }]}
           >
             <View style={styles.feedLoadingTopBar} />
             <View style={styles.feedLoadingTopBar} />
@@ -32022,6 +32293,8 @@ const styles = StyleSheet.create({
   feedBlankLoading: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: '#0b0d12',
+    zIndex: 28,
+    elevation: 28,
   },
   feedLoadingPulseLayer: {
     ...StyleSheet.absoluteFillObject,
