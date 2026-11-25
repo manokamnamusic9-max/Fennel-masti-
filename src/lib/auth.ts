@@ -10,6 +10,7 @@ import {
   RecaptchaVerifier,
   sendPasswordResetEmail,
   setPersistence,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPhoneNumber,
   signInWithPopup,
@@ -86,11 +87,22 @@ const friendlyFirebaseAuthError = (err: any, fallback = 'Authentication failed.'
     case 'auth/operation-not-allowed':
       return 'Yeh login method Firebase Console mein enabled nahi hai.';
     case 'auth/invalid-phone-number':
+    case 'auth/missing-phone-number':
       return 'Sahi phone number daalein (e.g. +91XXXXXXXXXX).';
     case 'auth/invalid-verification-code':
       return 'Galat 6-digit OTP hai. Sahi OTP daalein.';
     case 'auth/code-expired':
       return 'OTP expire ho gaya hai. Naya OTP bhejein.';
+    case 'auth/captcha-check-failed':
+      return 'reCAPTCHA verification fail hui. Dobara try karein.';
+    case 'auth/quota-exceeded':
+      return 'SMS limit temporarily poori ho gayi hai. Thodi der baad try karein.';
+    case 'auth/user-disabled':
+      return 'Yeh account disable kar diya gaya hai.';
+    case 'auth/account-exists-with-different-credential':
+      return 'Is email se pehle se doosra login method linked hai. Email/Password ya Google se try karein.';
+    case 'auth/popup-blocked':
+      return 'Popup block ho gaya hai. Dobara try karein.';
     case 'auth/network-request-failed':
       return 'Network error. Internet connection check karein.';
     default:
@@ -372,6 +384,11 @@ export const signOutUser = async () => {
     localStorage.setItem('@masti_just_logged_out', '1');
   } catch {}
   try {
+    if (typeof window !== 'undefined' && (window as any).AndroidBridge?.signOutGoogle) {
+      (window as any).AndroidBridge.signOutGoogle();
+    }
+  } catch {}
+  try {
     if (auth) await Promise.race([signOut(auth), new Promise((resolve) => setTimeout(resolve, 1000))]);
   } catch {}
   authListeners.forEach((fn) => fn(null));
@@ -598,9 +615,111 @@ export const signUpWithEmail = async (emailInput: string, pass: string) => {
   }
 };
 
+type NativeGoogleSignInPayload = {
+  success?: boolean;
+  cancelled?: boolean;
+  idToken?: string;
+  email?: string;
+  displayName?: string;
+  photoUrl?: string;
+  statusCode?: number;
+  error?: string;
+};
+
+let nativeGooglePendingResolve: ((payload: NativeGoogleSignInPayload) => void) | null = null;
+
+const invokeNativeAndroidGoogleSignIn = (): Promise<NativeGoogleSignInPayload> => {
+  return new Promise((resolve) => {
+    const bridge = typeof window !== 'undefined' ? (window as any).AndroidBridge : null;
+    if (!bridge || typeof bridge.startGoogleSignIn !== 'function') {
+      resolve({ success: false, error: 'Native Google Sign-In unavailable.' });
+      return;
+    }
+
+    if (nativeGooglePendingResolve) {
+      nativeGooglePendingResolve({
+        success: false,
+        cancelled: true,
+        error: 'auth/popup-closed-by-user',
+      });
+      nativeGooglePendingResolve = null;
+    }
+
+    let settled = false;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = (payload: NativeGoogleSignInPayload) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      if (nativeGooglePendingResolve === finish) {
+        nativeGooglePendingResolve = null;
+      }
+      resolve(payload);
+    };
+
+    nativeGooglePendingResolve = finish;
+    (window as any).__onNativeGoogleSignInResult = (payload: NativeGoogleSignInPayload) => {
+      finish(payload || { success: false, error: 'Google Sign-In failed.' });
+    };
+
+    timeoutId = setTimeout(() => {
+      finish({
+        success: false,
+        error: 'Google Sign-In timed out. Dobara try karein.',
+      });
+    }, 120000);
+
+    try {
+      const started = bridge.startGoogleSignIn();
+      if (started === false) {
+        finish({ success: false, error: 'Could not launch Google Sign-In picker.' });
+      }
+    } catch (err: any) {
+      finish({
+        success: false,
+        error: err?.message ? String(err.message) : 'Failed to start Google Sign-In.',
+      });
+    }
+  });
+};
+
 export const signInWithGoogle = async () => {
   try {
     if (!auth || !googleProvider) throw new Error('Firebase Auth unavailable');
+
+    const hasNativeBridge =
+      typeof window !== 'undefined' &&
+      typeof (window as any).AndroidBridge?.startGoogleSignIn === 'function';
+
+    if (hasNativeBridge) {
+      const nativeRes = await invokeNativeAndroidGoogleSignIn();
+      if (nativeRes.cancelled) {
+        return {
+          success: false,
+          cancelled: true,
+          error: 'auth/popup-closed-by-user',
+        };
+      }
+      if (!nativeRes.success || !nativeRes.idToken) {
+        return {
+          success: false,
+          error: nativeRes.error || 'Google Sign-In failed.',
+          code: nativeRes.statusCode ? `native/${nativeRes.statusCode}` : undefined,
+        };
+      }
+      const credential = GoogleAuthProvider.credential(nativeRes.idToken);
+      const fbUser = (await signInWithCredential(auth, credential)).user;
+      const appUser = toAppUser(fbUser);
+      currentUser = appUser;
+      try {
+        localStorage.setItem('@masti_current_user', JSON.stringify(appUser));
+      } catch {}
+      authListeners.forEach((fn) => fn(appUser));
+      void syncUserWithMastiBase(fbUser);
+      return { success: true, user: appUser };
+    }
+
     const fbUser = (await signInWithPopup(auth, googleProvider)).user;
     const appUser = toAppUser(fbUser);
     currentUser = appUser;
@@ -612,7 +731,12 @@ export const signInWithGoogle = async () => {
     return { success: true, user: appUser };
   } catch (err: any) {
     const code = String(err?.code || '');
-    if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
+    const isAndroidWebView =
+      typeof navigator !== 'undefined' && /\bwv\b/i.test(navigator.userAgent || '');
+    if (
+      !isAndroidWebView &&
+      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
+    ) {
       try {
         if (auth && googleProvider) {
           sessionStorage.setItem(GOOGLE_REDIRECT_PENDING_KEY, '1');
@@ -645,13 +769,15 @@ const ensureRecaptchaContainerElement = (): HTMLElement | null => {
   if (!el) {
     el = document.createElement('div');
     el.id = 'recaptcha-container';
-    el.style.position = 'fixed';
-    el.style.bottom = '0';
-    el.style.left = '0';
-    el.style.opacity = '0';
-    el.style.pointerEvents = 'none';
     document.body.appendChild(el);
   }
+  el.style.position = 'fixed';
+  el.style.bottom = '0px';
+  el.style.right = '0px';
+  el.style.width = '0px';
+  el.style.height = '0px';
+  el.style.overflow = 'visible';
+  el.style.zIndex = '2147483647';
   el.innerHTML = '';
   return el;
 };

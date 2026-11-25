@@ -91,6 +91,19 @@ jobs:
             echo "generated=true" >> "$GITHUB_OUTPUT"
           fi
 
+          echo "=== Release Keystore SHA-1 / SHA-256 (add SHA-1 to Firebase Console -> com.mastivideo.app for Google Sign-In) ==="
+          KEYSTORE_ALIAS_VAL="${ANDROID_KEY_ALIAS:-mastivideo}"
+          KEYTOOL_OUT="$(keytool -list -v -keystore android/app/release-keystore.jks -alias "$KEYSTORE_ALIAS_VAL" -storepass "$ANDROID_KEYSTORE_PASSWORD" 2>/dev/null || keytool -list -v -keystore android/app/release-keystore.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" 2>/dev/null || true)"
+          echo "$KEYTOOL_OUT" | grep -E "SHA1:|SHA256:" || true
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Android Release Signing Fingerprints"
+              echo '```'
+              echo "$KEYTOOL_OUT" | grep -E "Alias name:|SHA1:|SHA256:" || echo "Could not inspect keystore"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
           cd android
           ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
           cd ..

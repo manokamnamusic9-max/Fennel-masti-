@@ -27,6 +27,18 @@ import { LocalizedText, LocalizedTextInput } from '../lib/i18n';
 
 const { height } = Dimensions.get('window');
 const isValidPassword = (value: string) => value.length >= 6 && value.length <= 128;
+const isValidEmail = (value: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+
+const COUNTRY_CODES = [
+  { code: '+91', label: 'India (+91)' },
+  { code: '+1', label: 'US / Canada (+1)' },
+  { code: '+44', label: 'UK (+44)' },
+  { code: '+971', label: 'UAE (+971)' },
+  { code: '+65', label: 'Singapore (+65)' },
+  { code: '+61', label: 'Australia (+61)' },
+  { code: '+977', label: 'Nepal (+977)' },
+  { code: '+880', label: 'Bangladesh (+880)' },
+];
 
 interface LoginBottomSheetProps {
   visible: boolean;
@@ -46,12 +58,15 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
   const [isSignUp, setIsSignUp] = useState(false);
   const [resetMode, setResetMode] = useState(false);
   const [resetMessage, setResetMessage] = useState('');
-  const [countryCode] = useState('+91');
+  const [countryCode, setCountryCode] = useState('+91');
+  const [showCountryPicker, setShowCountryPicker] = useState(false);
   const [phone, setPhone] = useState('');
   const [otp, setOtp] = useState(['', '', '', '', '', '']);
+  const [otpSent, setOtpSent] = useState(false);
   const otpRefs = useRef<any[]>([]);
   const confirmationRef = useRef<any>(null);
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
 
   const clearError = () => setError('');
@@ -60,10 +75,13 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
     if (visible) {
       setError('');
       setLoading(false);
+      setGoogleLoading(false);
       setResetMode(false);
       setResetMessage('');
+      setShowCountryPicker(false);
     } else {
       confirmationRef.current = null;
+      setOtpSent(false);
     }
   }, [visible]);
 
@@ -120,8 +138,9 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
   };
 
   const handleEmailSignUp = async () => {
-    if (!emailOrUser.trim()) {
-      setError('Please enter your email address.');
+    const cleanEmail = emailOrUser.trim();
+    if (!cleanEmail || !isValidEmail(cleanEmail)) {
+      setError('Please enter a valid email address (e.g. name@gmail.com).');
       return;
     }
     if (!password) {
@@ -134,7 +153,7 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
     }
     setLoading(true);
     setError('');
-    const res: any = await signUpWithEmail(emailOrUser.trim(), password);
+    const res: any = await signUpWithEmail(cleanEmail, password);
     setLoading(false);
     if (res.success) onLogin();
     else setError(res.error || 'Could not create account.');
@@ -146,44 +165,66 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
   };
 
   const handleGoogle = async () => {
+    if (loading || googleLoading) return;
+    setGoogleLoading(true);
     setLoading(true);
     setError('');
+    setResetMessage('');
     const res: any = await signInWithGoogle();
     setLoading(false);
+    setGoogleLoading(false);
     if (res.success) {
       if (!('redirecting' in res && res.redirecting)) onLogin();
-    } else if (res.error !== 'auth/popup-closed-by-user') {
+    } else if (!res.cancelled && res.error !== 'auth/popup-closed-by-user') {
       setError(res.error || 'Google sign-in failed.');
     }
   };
 
   const handleForgotPassword = async () => {
-    if (!emailOrUser.trim()) {
+    if (!resetMode) {
       setResetMode(true);
       setResetMessage('');
-      setError('Enter the email address where you want the password reset link.');
+      setError('');
+      if (!emailOrUser.trim()) return;
+    }
+    const cleanEmail = emailOrUser.trim();
+    if (!cleanEmail || !isValidEmail(cleanEmail)) {
+      setError('Enter your registered email address to receive a password reset link.');
       return;
     }
     setLoading(true);
     setError('');
     setResetMessage('');
-    const res: any = await forgotPassword(emailOrUser.trim());
+    const res: any = await forgotPassword(cleanEmail);
     setLoading(false);
     if (res.success) setResetMessage('Password reset link sent. Check your inbox and spam folder.');
     else setError(res.error || 'Failed to send password reset link.');
   };
 
+  const normalizePhoneDigits = (raw: string) => {
+    let digits = raw.replace(/[^0-9]/g, '');
+    const ccDigits = countryCode.replace(/[^0-9]/g, '');
+    if (digits.length > 10 && digits.startsWith(ccDigits)) {
+      digits = digits.slice(ccDigits.length);
+    } else if (countryCode === '+91' && digits.length === 11 && digits.startsWith('0')) {
+      digits = digits.slice(1);
+    }
+    return digits.slice(0, 14);
+  };
+
   const handleSendOTP = async () => {
-    if (!phone.trim() || phone.length < 10) {
+    const cleanPhone = normalizePhoneDigits(phone);
+    if (!cleanPhone || cleanPhone.length < (countryCode === '+91' ? 10 : 7)) {
       setError('Please enter a valid phone number.');
       return;
     }
     setLoading(true);
     setError('');
-    const res: any = await sendPhoneOtp(`${countryCode}${phone}`);
+    const res: any = await sendPhoneOtp(`${countryCode}${cleanPhone}`);
     setLoading(false);
     if (res.success) {
       confirmationRef.current = res.confirmation || null;
+      setOtpSent(true);
       setOtp(['', '', '', '', '', '']);
       setActiveTab('otp');
     } else {
@@ -192,13 +233,14 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
   };
 
   const handleVerifyOTP = async () => {
+    if (!otpSent || !confirmationRef.current) {
+      setActiveTab('phone');
+      setError('Please enter your phone number and request an OTP first.');
+      return;
+    }
     const code = otp.join('');
     if (code.length < 6) {
       setError('Please enter the 6-digit OTP.');
-      return;
-    }
-    if (!confirmationRef.current) {
-      setError('Please request a new OTP.');
       return;
     }
     setLoading(true);
@@ -215,21 +257,33 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
   };
 
   const handleOtpChange = (val: string, idx: number) => {
+    const digits = val.replace(/[^0-9]/g, '');
+    if (digits.length > 1) {
+      const next = [...otp];
+      for (let offset = 0; offset < digits.length && idx + offset < 6; offset++) {
+        next[idx + offset] = digits[offset];
+      }
+      setOtp(next);
+      const nextFocus = Math.min(5, idx + digits.length);
+      otpRefs.current[nextFocus]?.focus?.();
+      return;
+    }
     const next = [...otp];
-    next[idx] = val.replace(/[^0-9]/g, '').slice(-1);
+    next[idx] = digits.slice(-1);
     setOtp(next);
-    if (val && idx < 5) otpRefs.current[idx + 1]?.focus?.();
-    if (!val && idx > 0) otpRefs.current[idx - 1]?.focus?.();
+    clearError();
+    if (digits && idx < 5) otpRefs.current[idx + 1]?.focus?.();
+    if (!digits && idx > 0) otpRefs.current[idx - 1]?.focus?.();
   };
 
   const getLoginAction = () => {
     if (resetMode) {
-      handleForgotPassword();
+      void handleForgotPassword();
       return;
     }
     if (activeTab === 'email') handleEmailSubmit();
-    else if (activeTab === 'phone') handleSendOTP();
-    else handleVerifyOTP();
+    else if (activeTab === 'phone') void handleSendOTP();
+    else void handleVerifyOTP();
   };
 
   const getLoginLabel = () => {
@@ -300,7 +354,7 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
                       <Ionicons name="mail-outline" size={20} color="#666" style={styles.inputIcon} />
                       <LocalizedTextInput
                         style={styles.input}
-                        placeholder="Email or Username"
+                        placeholder={resetMode || isSignUp ? 'Email Address' : 'Email or Username'}
                         placeholderTextColor="#555"
                         value={emailOrUser}
                         onChangeText={(t: string) => {
@@ -383,10 +437,15 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
                 {activeTab === 'phone' && (
                   <>
                     <View style={[styles.inputRow, !!error && styles.inputRowError]}>
-                      <View style={styles.countryCodeBox}>
+                      <TouchableOpacity
+                        style={styles.countryCodeBox}
+                        onPress={() => setShowCountryPicker((prev) => !prev)}
+                        activeOpacity={0.75}
+                        disabled={loading}
+                      >
                         <LocalizedText style={styles.countryCodeText}>{countryCode}</LocalizedText>
-                        <Ionicons name="chevron-down" size={16} color="#666" />
-                      </View>
+                        <Ionicons name={showCountryPicker ? 'chevron-up' : 'chevron-down'} size={16} color="#888" />
+                      </TouchableOpacity>
                       <View style={styles.countryDivider} />
                       <LocalizedTextInput
                         style={[styles.input, { flex: 1 }]}
@@ -394,52 +453,101 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
                         placeholderTextColor="#555"
                         value={phone}
                         onChangeText={(t: string) => {
-                          setPhone(t.replace(/[^0-9]/g, ''));
+                          setPhone(normalizePhoneDigits(t));
                           clearError();
                         }}
                         keyboardType="phone-pad"
-                        maxLength={10}
+                        maxLength={14}
                         returnKeyType="done"
+                        onSubmitEditing={() => void handleSendOTP()}
                         editable={!loading}
                       />
                     </View>
-                    <LocalizedText style={styles.phoneHint}>We&apos;ll send an OTP to verify your number</LocalizedText>
+                    {showCountryPicker && (
+                      <View style={styles.countryDropdown}>
+                        {COUNTRY_CODES.map((item) => (
+                          <TouchableOpacity
+                            key={item.code}
+                            style={[
+                              styles.countryOption,
+                              countryCode === item.code && styles.countryOptionActive,
+                            ]}
+                            onPress={() => {
+                              setCountryCode(item.code);
+                              setShowCountryPicker(false);
+                              clearError();
+                            }}
+                          >
+                            <LocalizedText style={styles.countryOptionText}>{item.label}</LocalizedText>
+                            {countryCode === item.code && (
+                              <Ionicons name="checkmark" size={16} color="#FF2D55" />
+                            )}
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                    )}
+                    <LocalizedText style={styles.phoneHint}>We&apos;ll send a Firebase OTP to verify your number</LocalizedText>
                   </>
                 )}
 
                 {activeTab === 'otp' && (
                   <>
-                    <LocalizedText style={styles.otpHint}>
-                      {'Enter the 6-digit OTP sent to'}
-                      {'\n'}
-                      <LocalizedText style={styles.otpPhone}>
-                        {countryCode} {phone || 'your number'}
-                      </LocalizedText>
-                    </LocalizedText>
-                    <View style={styles.otpRow}>
-                      {otp.map((digit, i) => (
-                        <LocalizedTextInput
-                          key={i}
-                          ref={(r: any) => {
-                            otpRefs.current[i] = r;
+                    {!otpSent ? (
+                      <View style={styles.otpEmptyCard}>
+                        <LocalizedText style={styles.otpHint}>
+                          Enter your phone number in the Phone tab to receive a 6-digit Firebase OTP.
+                        </LocalizedText>
+                        <TouchableOpacity
+                          style={styles.otpRequestBtn}
+                          onPress={() => {
+                            setActiveTab('phone');
+                            clearError();
                           }}
-                          style={[styles.otpBox, digit ? styles.otpBoxFilled : null]}
-                          value={digit}
-                          onChangeText={(v: string) => handleOtpChange(v, i)}
-                          keyboardType="number-pad"
-                          maxLength={1}
-                          textAlign="center"
-                          selectTextOnFocus={true}
-                          editable={!loading}
-                        />
-                      ))}
-                    </View>
-                    <TouchableOpacity style={styles.resendRow} onPress={handleResendOTP} disabled={loading}>
-                      <LocalizedText style={styles.resendText}>
-                        {"Didn't get OTP? "}
-                        <LocalizedText style={styles.resendLink}>Resend</LocalizedText>
-                      </LocalizedText>
-                    </TouchableOpacity>
+                          activeOpacity={0.8}
+                        >
+                          <LocalizedText style={styles.otpRequestBtnText}>Go to Phone Number</LocalizedText>
+                        </TouchableOpacity>
+                      </View>
+                    ) : (
+                      <>
+                        <LocalizedText style={styles.otpHint}>
+                          {'Enter the 6-digit OTP sent to'}
+                          {'\n'}
+                          <LocalizedText style={styles.otpPhone}>
+                            {countryCode} {phone || 'your number'}
+                          </LocalizedText>
+                        </LocalizedText>
+                        <View style={styles.otpRow}>
+                          {otp.map((digit, i) => (
+                            <LocalizedTextInput
+                              key={i}
+                              ref={(r: any) => {
+                                otpRefs.current[i] = r;
+                              }}
+                              style={[styles.otpBox, digit ? styles.otpBoxFilled : null]}
+                              value={digit}
+                              onChangeText={(v: string) => handleOtpChange(v, i)}
+                              onKeyPress={(e: any) => {
+                                if (e?.nativeEvent?.key === 'Backspace' && !otp[i] && i > 0) {
+                                  otpRefs.current[i - 1]?.focus?.();
+                                }
+                              }}
+                              keyboardType="number-pad"
+                              maxLength={6}
+                              textAlign="center"
+                              selectTextOnFocus={true}
+                              editable={!loading}
+                            />
+                          ))}
+                        </View>
+                        <TouchableOpacity style={styles.resendRow} onPress={handleResendOTP} disabled={loading}>
+                          <LocalizedText style={styles.resendText}>
+                            {"Didn't get OTP? "}
+                            <LocalizedText style={styles.resendLink}>Resend</LocalizedText>
+                          </LocalizedText>
+                        </TouchableOpacity>
+                      </>
+                    )}
                   </>
                 )}
 
@@ -484,18 +592,32 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
                 </View>
 
                 <View style={styles.socialRow}>
-                  <TouchableOpacity style={styles.socialCircle} onPress={handleGoogle} disabled={loading}>
-                    <LocalizedText style={styles.googleG}>G</LocalizedText>
+                  <TouchableOpacity
+                    style={styles.socialGoogleBtn}
+                    onPress={handleGoogle}
+                    disabled={loading || googleLoading}
+                    activeOpacity={0.85}
+                  >
+                    {googleLoading ? (
+                      <ActivityIndicator color="#fff" size="small" />
+                    ) : (
+                      <>
+                        <LocalizedText style={styles.googleG}>G</LocalizedText>
+                        <LocalizedText style={styles.socialBtnLabel}>Google</LocalizedText>
+                      </>
+                    )}
                   </TouchableOpacity>
                   <TouchableOpacity
-                    style={styles.socialCircle}
+                    style={styles.socialPhoneBtn}
                     onPress={() => {
                       setActiveTab('phone');
                       clearError();
                     }}
-                    disabled={loading}
+                    disabled={loading || googleLoading}
+                    activeOpacity={0.85}
                   >
-                    <Ionicons name="call" size={22} color="#FF2D55" />
+                    <Ionicons name="call" size={18} color="#FF2D55" />
+                    <LocalizedText style={styles.socialBtnLabel}>Phone OTP</LocalizedText>
                   </TouchableOpacity>
                 </View>
 
@@ -519,8 +641,6 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
                     <LocalizedText style={styles.legalNoticeLink}>Privacy Policy</LocalizedText>
                   </LocalizedText>
                 </TouchableOpacity>
-
-                {Platform.OS === 'web' && <View nativeID="recaptcha-container" style={styles.recaptchaContainer} />}
               </ScrollView>
             </KeyboardAvoidingView>
           </Animated.View>
@@ -791,22 +911,87 @@ const styles = StyleSheet.create({
   socialRow: {
     flexDirection: 'row',
     justifyContent: 'center',
-    gap: 20,
+    gap: 12,
   },
-  socialCircle: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
+  socialGoogleBtn: {
+    flex: 1,
+    height: 50,
+    borderRadius: 14,
     backgroundColor: '#1a1a1a',
     borderWidth: 1,
     borderColor: '#2a2a2a',
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 8,
+  },
+  socialPhoneBtn: {
+    flex: 1,
+    height: 50,
+    borderRadius: 14,
+    backgroundColor: '#1a1a1a',
+    borderWidth: 1,
+    borderColor: '#2a2a2a',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  socialBtnLabel: {
+    color: '#fff',
+    fontSize: 14,
+    fontWeight: '600',
   },
   googleG: {
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: '800',
     color: '#EA4335',
+  },
+  countryDropdown: {
+    backgroundColor: '#161618',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#2a2a2a',
+    marginTop: -6,
+    marginBottom: 14,
+    overflow: 'hidden',
+  },
+  countryOption: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#222',
+  },
+  countryOptionActive: {
+    backgroundColor: 'rgba(255,45,85,0.1)',
+  },
+  countryOptionText: {
+    color: '#eee',
+    fontSize: 13.5,
+    fontWeight: '500',
+  },
+  otpEmptyCard: {
+    backgroundColor: '#151517',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#26262a',
+    padding: 16,
+    alignItems: 'center',
+    marginBottom: 18,
+  },
+  otpRequestBtn: {
+    backgroundColor: '#26262a',
+    borderRadius: 10,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+  },
+  otpRequestBtnText: {
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '600',
   },
   legalNoticeRow: {
     marginTop: 22,
@@ -823,10 +1008,5 @@ const styles = StyleSheet.create({
     color: '#38bdf8',
     fontWeight: '600',
     textDecorationLine: 'underline',
-  },
-  recaptchaContainer: {
-    width: 1,
-    height: 1,
-    opacity: 0,
   },
 });

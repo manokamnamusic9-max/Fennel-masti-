@@ -21,6 +21,7 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.View;
 import android.view.WindowManager;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -46,6 +47,15 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.WebViewListener;
+import com.google.android.gms.auth.api.signin.GoogleSignIn;
+import com.google.android.gms.auth.api.signin.GoogleSignInAccount;
+import com.google.android.gms.auth.api.signin.GoogleSignInClient;
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions;
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes;
+import com.google.android.gms.common.api.ApiException;
+import com.google.android.gms.common.api.CommonStatusCodes;
+import com.google.android.gms.tasks.OnCompleteListener;
+import com.google.android.gms.tasks.Task;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -63,11 +73,14 @@ public class MainActivity extends BridgeActivity {
     private static final int REQ_PERM_CAMERA = 1002;
     private static final int REQ_PERM_MIC = 1003;
     private static final int REQ_PERM_NOTIF = 1004;
+    private static final String DEFAULT_WEB_CLIENT_ID = "669297294909-goc4vvb8vdn0uqc2lv3ltlurn2vakva6.apps.googleusercontent.com";
     private int lastTopInsetDp = 0;
     private ValueCallback<Uri[]> pendingFilePathCallback = null;
     private ActivityResultLauncher<Intent> fileChooserLauncher = null;
     private ActivityResultLauncher<PickVisualMediaRequest> pickSingleMediaLauncher = null;
     private ActivityResultLauncher<PickVisualMediaRequest> pickMultipleMediaLauncher = null;
+    private ActivityResultLauncher<Intent> googleSignInLauncher = null;
+    private volatile boolean googleSignInInFlight = false;
 
     public class WebAppInterface {
         @JavascriptInterface
@@ -277,6 +290,136 @@ public class MainActivity extends BridgeActivity {
             } catch (Exception e) {
                 return false;
             }
+        }
+
+        @JavascriptInterface
+        public boolean hasNativeGoogleSignIn() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean startGoogleSignIn() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    launchNativeGoogleSignIn();
+                }
+            });
+            return true;
+        }
+
+        @JavascriptInterface
+        public void signOutGoogle() {
+            try {
+                GoogleSignInClient client = buildGoogleSignInClient();
+                if (client != null) {
+                    client.signOut();
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private String resolveGoogleWebClientId() {
+        try {
+            int resId = getResources().getIdentifier("default_web_client_id", "string", getPackageName());
+            if (resId != 0) {
+                String value = getString(resId);
+                if (value != null && !value.trim().isEmpty()) {
+                    return value.trim();
+                }
+            }
+        } catch (Exception ignored) {}
+        return DEFAULT_WEB_CLIENT_ID;
+    }
+
+    private GoogleSignInClient buildGoogleSignInClient() {
+        String webClientId = resolveGoogleWebClientId();
+        GoogleSignInOptions gso = new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestIdToken(webClientId)
+            .requestEmail()
+            .requestProfile()
+            .build();
+        return GoogleSignIn.getClient(MainActivity.this, gso);
+    }
+
+    private void dispatchGoogleSignInResultToWeb(
+        final boolean success,
+        final boolean cancelled,
+        final String idToken,
+        final String email,
+        final String displayName,
+        final String photoUrl,
+        final int statusCode,
+        final String errorMessage
+    ) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject payload = new JSONObject();
+                    payload.put("success", success);
+                    payload.put("cancelled", cancelled);
+                    payload.put("idToken", idToken != null ? idToken : "");
+                    payload.put("email", email != null ? email : "");
+                    payload.put("displayName", displayName != null ? displayName : "");
+                    payload.put("photoUrl", photoUrl != null ? photoUrl : "");
+                    payload.put("statusCode", statusCode);
+                    payload.put("error", errorMessage != null ? errorMessage : "");
+                    if (bridge != null && bridge.getWebView() != null) {
+                        String js = "try{window.__onNativeGoogleSignInResult&&window.__onNativeGoogleSignInResult("
+                            + payload.toString()
+                            + ");}catch(e){}";
+                        bridge.getWebView().evaluateJavascript(js, null);
+                    }
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    private void launchNativeGoogleSignIn() {
+        if (googleSignInLauncher == null) {
+            dispatchGoogleSignInResultToWeb(false, false, "", "", "", "", -1, "Google Sign-In launcher unavailable.");
+            return;
+        }
+        if (googleSignInInFlight) {
+            return;
+        }
+        googleSignInInFlight = true;
+        try {
+            final GoogleSignInClient client = buildGoogleSignInClient();
+            client.signOut().addOnCompleteListener(this, new OnCompleteListener<Void>() {
+                @Override
+                public void onComplete(@NonNull Task<Void> task) {
+                    try {
+                        Intent signInIntent = client.getSignInIntent();
+                        googleSignInLauncher.launch(signInIntent);
+                    } catch (Exception launchErr) {
+                        googleSignInInFlight = false;
+                        dispatchGoogleSignInResultToWeb(
+                            false,
+                            false,
+                            "",
+                            "",
+                            "",
+                            "",
+                            -1,
+                            launchErr.getMessage() != null ? launchErr.getMessage() : "Could not open Google Sign-In picker."
+                        );
+                    }
+                }
+            });
+        } catch (Exception err) {
+            googleSignInInFlight = false;
+            dispatchGoogleSignInResultToWeb(
+                false,
+                false,
+                "",
+                "",
+                "",
+                "",
+                -1,
+                err.getMessage() != null ? err.getMessage() : "Google Sign-In failed to initialize."
+            );
         }
     }
 
@@ -527,6 +670,73 @@ public class MainActivity extends BridgeActivity {
             }
         );
 
+        googleSignInLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            new ActivityResultCallback<ActivityResult>() {
+                @Override
+                public void onActivityResult(ActivityResult result) {
+                    googleSignInInFlight = false;
+                    Intent data = result != null ? result.getData() : null;
+                    if (result != null && result.getResultCode() == Activity.RESULT_CANCELED && data == null) {
+                        dispatchGoogleSignInResultToWeb(false, true, "", "", "", "", GoogleSignInStatusCodes.SIGN_IN_CANCELLED, "auth/popup-closed-by-user");
+                        return;
+                    }
+                    try {
+                        Task<GoogleSignInAccount> task = GoogleSignIn.getSignedInAccountFromIntent(data);
+                        GoogleSignInAccount account = task.getResult(ApiException.class);
+                        String idToken = account != null ? account.getIdToken() : null;
+                        if (account == null || idToken == null || idToken.trim().isEmpty()) {
+                            dispatchGoogleSignInResultToWeb(
+                                false,
+                                false,
+                                "",
+                                "",
+                                "",
+                                "",
+                                -1,
+                                "Google account token was empty. Verify Firebase Web Client ID and SHA-1 setup."
+                            );
+                            return;
+                        }
+                        String email = account.getEmail() != null ? account.getEmail() : "";
+                        String displayName = account.getDisplayName() != null ? account.getDisplayName() : "";
+                        String photoUrl = account.getPhotoUrl() != null ? account.getPhotoUrl().toString() : "";
+                        dispatchGoogleSignInResultToWeb(true, false, idToken, email, displayName, photoUrl, 0, "");
+                    } catch (ApiException apiErr) {
+                        int code = apiErr.getStatusCode();
+                        if (code == GoogleSignInStatusCodes.SIGN_IN_CANCELLED || code == CommonStatusCodes.CANCELED) {
+                            dispatchGoogleSignInResultToWeb(false, true, "", "", "", "", code, "auth/popup-closed-by-user");
+                            return;
+                        }
+                        String msg;
+                        if (code == CommonStatusCodes.DEVELOPER_ERROR) {
+                            msg = "Google Sign-In SHA-1 mismatch (code 10). Add this APK keystore SHA-1 in Firebase Console for com.mastivideo.app.";
+                        } else if (code == CommonStatusCodes.NETWORK_ERROR) {
+                            msg = "Network error during Google Sign-In. Internet connection check karein.";
+                        } else if (code == GoogleSignInStatusCodes.SIGN_IN_CURRENTLY_IN_PROGRESS) {
+                            msg = "Google Sign-In already in progress.";
+                        } else if (code == GoogleSignInStatusCodes.SIGN_IN_FAILED) {
+                            msg = "Google Sign-In failed on this device (code 12500). Ensure Google Play Services and Firebase SHA-1 are configured.";
+                        } else {
+                            msg = "Google Sign-In failed (code " + code + ").";
+                        }
+                        dispatchGoogleSignInResultToWeb(false, false, "", "", "", "", code, msg);
+                    } catch (Exception err) {
+                        dispatchGoogleSignInResultToWeb(
+                            false,
+                            false,
+                            "",
+                            "",
+                            "",
+                            "",
+                            -1,
+                            err.getMessage() != null ? err.getMessage() : "Google Sign-In failed."
+                        );
+                    }
+                }
+            }
+        );
+
         if (this.bridge != null) {
             this.bridge.addWebViewListener(new WebViewListener() {
                 @Override
@@ -538,9 +748,14 @@ public class MainActivity extends BridgeActivity {
         }
 
         if (this.bridge != null && this.bridge.getWebView() != null) {
-            this.bridge.getWebView().addJavascriptInterface(new WebAppInterface(), "AndroidBridge");
+            WebView webView = this.bridge.getWebView();
+            webView.addJavascriptInterface(new WebAppInterface(), "AndroidBridge");
 
-            WebSettings settings = this.bridge.getWebView().getSettings();
+            CookieManager cookieManager = CookieManager.getInstance();
+            cookieManager.setAcceptCookie(true);
+            cookieManager.setAcceptThirdPartyCookies(webView, true);
+
+            WebSettings settings = webView.getSettings();
             settings.setMediaPlaybackRequiresUserGesture(false);
             settings.setJavaScriptEnabled(true);
             settings.setDomStorageEnabled(true);
@@ -755,6 +970,12 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         applyEdgeToEdgeCutoutMode();
         ViewCompat.requestApplyInsets(getWindow().getDecorView());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
     }
 
     @Override

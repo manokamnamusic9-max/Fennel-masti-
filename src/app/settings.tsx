@@ -963,6 +963,7 @@ export default function SettingsScreen() {
         ? StatusBar.currentHeight ?? 24
         : 44,
     ) + (Platform.OS === 'android' ? 24 : 12);
+  const monetizationHeaderTopInset = Math.max(insets.top, 8);
   const [dataUsage, setDataUsage] = useState(1); // 0 = Wi-Fi Only, 1 = Mobile Data & Wi-Fi
   const [cacheSizeBytes, setCacheSizeBytes] = useState<number | null>(null);
   const [cacheSizeLoaded, setCacheSizeLoaded] = useState(false);
@@ -2332,7 +2333,7 @@ export default function SettingsScreen() {
       icon: 'cash' as const,
       iconBg: '#059669',
       label: 'Monetize',
-      subtitle: 'Controlled by MastiBase · View earnings & payouts',
+      subtitle: 'View earnings & payouts',
       rightText: monetization.loaded
         ? userMonetizationActive
           ? 'Active'
@@ -2524,7 +2525,7 @@ export default function SettingsScreen() {
           <View
             style={[
               styles.monetizationHeader,
-              { paddingTop: modalTopInset },
+              { paddingTop: monetizationHeaderTopInset },
             ]}
           >
             <Pressable
@@ -2544,7 +2545,7 @@ export default function SettingsScreen() {
                 payoutSubmitted || payoutScreen ? 'Back to monetization' : 'Close monetization'
               }
             >
-              <Ionicons name="arrow-back" size={25} color="#f5f5f5" />
+              <Ionicons name="arrow-back" size={22} color="#f5f5f5" />
             </Pressable>
             <Text style={styles.monetizationHeaderTitle}>
               {payoutSubmitted ? 'Payout Submitted' : payoutScreen ? 'Payouts' : 'Monetization'}
@@ -2558,7 +2559,7 @@ export default function SettingsScreen() {
               hitSlop={10}
               accessibilityLabel="About monetization"
             >
-              <Ionicons name="information-circle-outline" size={26} color="#f5f5f5" />
+              <Ionicons name="information-circle-outline" size={22} color="#f5f5f5" />
             </Pressable>
           </View>
 
@@ -2807,7 +2808,7 @@ export default function SettingsScreen() {
                   <View style={styles.monetizeControlHeader}>
                     <Ionicons
                       name={userMonetizationActive ? 'checkmark-circle' : 'lock-closed'}
-                      size={18}
+                      size={16}
                       color={userMonetizationActive ? '#43f27b' : '#f87171'}
                     />
                     <Text
@@ -2818,13 +2819,12 @@ export default function SettingsScreen() {
                     >
                       {userMonetizationActive ? 'Monetization ON' : 'Monetization OFF'}
                     </Text>
-                    <Text style={styles.monetizeControlSource}>MastiBase Control</Text>
                   </View>
                   <Text style={styles.monetizeControlMessage}>
                     {monetization.statusMessage ||
                       (userMonetizationActive
-                        ? 'Your account monetization is active on MastiBase.'
-                        : 'Monetization is currently turned OFF for this account from MastiBase Admin.')}
+                        ? 'Your account monetization is active.'
+                        : 'Monetization is currently turned OFF for this account.')}
                   </Text>
                 </View>
 
@@ -2851,7 +2851,7 @@ export default function SettingsScreen() {
                       Alert.alert(
                         'Monetization Off',
                         monetization.statusMessage ||
-                          'MastiBase Admin has turned OFF monetization for your account. Payouts are currently blocked.',
+                          'Monetization is currently turned OFF for your account. Payouts are currently blocked.',
                       );
                       return;
                     }
@@ -2868,7 +2868,7 @@ export default function SettingsScreen() {
                         !userMonetizationActive && { color: '#f87171' },
                       ]}
                     >
-                      {userMonetizationActive ? 'Active' : 'Off (Disabled by MastiBase)'}
+                      {userMonetizationActive ? 'Active' : 'Off'}
                     </Text>
                   </View>
                   <View style={styles.earningsSummaryRowRight}>
@@ -2953,14 +2953,14 @@ export default function SettingsScreen() {
         onRequestClose={() => setViewRewardsScreen(false)}
       >
         <View style={styles.monetizationScreen}>
-          <View style={[styles.monetizationHeader, { paddingTop: modalTopInset }]}>
+          <View style={[styles.monetizationHeader, { paddingTop: monetizationHeaderTopInset }]}>
             <Pressable
               style={styles.monetizationHeaderButton}
               onPress={() => setViewRewardsScreen(false)}
               hitSlop={10}
               accessibilityLabel="Back to monetization"
             >
-              <Ionicons name="chevron-back" size={28} color="#f5f5f5" />
+              <Ionicons name="chevron-back" size={23} color="#f5f5f5" />
             </Pressable>
             <Text style={styles.monetizationHeaderTitle}>Reel Play Rewards</Text>
             <Pressable
@@ -2974,7 +2974,7 @@ export default function SettingsScreen() {
               hitSlop={10}
               accessibilityLabel="About Reel Play Rewards"
             >
-              <Ionicons name="information-circle-outline" size={27} color="#f5f5f5" />
+              <Ionicons name="information-circle-outline" size={22} color="#f5f5f5" />
             </Pressable>
           </View>
           <ViewRewardsDetails
@@ -2998,13 +2998,13 @@ export default function SettingsScreen() {
         onRequestClose={() => setCriteriaTool(null)}
       >
         <View style={styles.monetizationScreen}>
-          <View style={[styles.monetizationHeader, { paddingTop: modalTopInset }]}>
+          <View style={[styles.monetizationHeader, { paddingTop: monetizationHeaderTopInset }]}>
             <Pressable
               style={styles.monetizationHeaderButton}
               onPress={() => setCriteriaTool(null)}
               hitSlop={10}
             >
-              <Ionicons name="chevron-back" size={28} color="#f5f5f5" />
+              <Ionicons name="chevron-back" size={23} color="#f5f5f5" />
             </Pressable>
             <Text style={styles.monetizationHeaderTitle}>
               {criteriaTool?.title ?? 'Eligibility'}
@@ -4342,23 +4342,23 @@ const styles = StyleSheet.create({
     elevation: 20,
   },
   monetizationHeader: {
-    minHeight: 68,
-    paddingHorizontal: 16,
-    paddingBottom: 10,
+    minHeight: 46,
+    paddingHorizontal: 14,
+    paddingBottom: 6,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     backgroundColor: '#000',
   },
   monetizationHeaderButton: {
-    width: 34,
-    height: 34,
+    width: 30,
+    height: 30,
     alignItems: 'center',
     justifyContent: 'center',
   },
   monetizationHeaderTitle: {
     color: '#f5f5f5',
-    fontSize: 20,
+    fontSize: 16,
     fontWeight: '700',
     letterSpacing: -0.2,
   },
@@ -4694,9 +4694,9 @@ const styles = StyleSheet.create({
   monetizeControlBanner: {
     borderRadius: 12,
     borderWidth: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    marginTop: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginTop: 6,
     marginBottom: 8,
   },
   monetizeControlBannerActive: {
@@ -4714,51 +4714,51 @@ const styles = StyleSheet.create({
     marginBottom: 4,
   },
   monetizeControlTitle: {
-    fontSize: 15,
+    fontSize: 13,
     fontWeight: '700',
     flex: 1,
   },
   monetizeControlSource: {
     color: '#9ca3af',
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: '600',
     textTransform: 'uppercase',
     letterSpacing: 0.4,
   },
   monetizeControlMessage: {
     color: '#d4d4d8',
-    fontSize: 13,
-    lineHeight: 19,
+    fontSize: 12,
+    lineHeight: 17,
   },
   monetizationSectionTitle: {
     color: '#ffffff',
-    fontSize: 22,
+    fontSize: 17,
     fontWeight: '700',
-    marginTop: 14,
-    marginBottom: 16,
+    marginTop: 10,
+    marginBottom: 10,
   },
   earningsSummaryBlock: {
     paddingBottom: 4,
   },
   earningsSummaryLabel: {
     color: '#8e8e93',
-    fontSize: 15,
+    fontSize: 13,
     fontWeight: '400',
     marginBottom: 4,
   },
   earningsSummaryAmount: {
     color: '#ffffff',
-    fontSize: 44,
-    lineHeight: 52,
+    fontSize: 32,
+    lineHeight: 38,
     fontWeight: '700',
-    letterSpacing: -0.6,
+    letterSpacing: -0.5,
   },
   nextPayoutText: {
     color: '#8e8e93',
-    fontSize: 15,
+    fontSize: 13,
     fontWeight: '400',
-    marginTop: 6,
-    marginBottom: 20,
+    marginTop: 5,
+    marginBottom: 14,
   },
   monetizationDivider: {
     height: StyleSheet.hairlineWidth,
@@ -4766,25 +4766,25 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   earningsSummaryRow: {
-    minHeight: 58,
+    minHeight: 52,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 14,
+    paddingVertical: 12,
   },
   earningsSummaryRowLeft: {
     flex: 1,
   },
   earningsSummaryRowLabel: {
     color: '#ffffff',
-    fontSize: 18,
+    fontSize: 15,
     fontWeight: '600',
   },
   earningsSummaryStatus: {
     color: '#8e8e93',
-    fontSize: 15,
+    fontSize: 13,
     fontWeight: '400',
-    marginTop: 4,
+    marginTop: 3,
   },
   earningsSummaryStatusActive: {
     color: '#60a5fa',
@@ -4792,19 +4792,19 @@ const styles = StyleSheet.create({
   earningsSummaryRowRight: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: 10,
   },
   earningsSummaryRowAmount: {
     color: '#ffffff',
-    fontSize: 17,
+    fontSize: 15,
     fontWeight: '500',
   },
   monetizationGroupTitle: {
     color: '#ffffff',
-    fontSize: 22,
+    fontSize: 17,
     fontWeight: '700',
-    marginTop: 32,
-    marginBottom: 6,
+    marginTop: 22,
+    marginBottom: 4,
   },
   monetizationOptionsList: {
     paddingBottom: 28,
@@ -4812,12 +4812,12 @@ const styles = StyleSheet.create({
   monetizationOption: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 18,
+    paddingVertical: 14,
   },
   monetizationOptionIconWrap: {
-    width: 34,
-    height: 34,
-    marginRight: 16,
+    width: 30,
+    height: 30,
+    marginRight: 14,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -4828,15 +4828,15 @@ const styles = StyleSheet.create({
   },
   monetizationOptionTitle: {
     color: '#ffffff',
-    fontSize: 17,
-    lineHeight: 22,
+    fontSize: 15,
+    lineHeight: 20,
     fontWeight: '600',
   },
   monetizationOptionDescription: {
     color: '#8e8e93',
-    fontSize: 14,
-    lineHeight: 20,
-    marginTop: 4,
+    fontSize: 12.5,
+    lineHeight: 17,
+    marginTop: 3,
   },
   monetizationOptionRight: {
     flexDirection: 'row',
