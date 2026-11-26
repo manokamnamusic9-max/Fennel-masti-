@@ -157,11 +157,11 @@ const googleServicesJsonContent = JSON.stringify({
       },
       oauth_client: [
         {
-          client_id: '669297294909-t1f0oddk1k1qt35388sork7i7o3vls1m.apps.googleusercontent.com',
+          client_id: '669297294909-vp7f4k7en5cc36e081lrmsoh1q8pocn7.apps.googleusercontent.com',
           client_type: 1,
           android_info: {
             package_name: 'com.mastivideo.app',
-            certificate_hash: '858de0d6330b32768b565c9e1036d8d06266c1ed',
+            certificate_hash: '44351a644415c4e1d1c9bc8586e3d24f92edf11d',
           },
         },
         {
