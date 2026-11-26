@@ -3502,7 +3502,7 @@ export default function SettingsScreen() {
                     return;
                   }
                   setHelpModal(false);
-                  void Linking.openURL('https://play.google.com/store/apps/details?id=com.mastivideo.app')
+                  void Linking.openURL('https://play.google.com/store/apps/details?id=com.mastivideo.app2')
                     .catch(() => {
                       showSuccessToast('Shukriya! Play Store par Masti Video ko rate zaroor karein.');
                     });
@@ -3989,7 +3989,7 @@ export default function SettingsScreen() {
               {legalDocType === 'privacy' && (
                 <View style={{ paddingBottom: 32, gap: 12 }}>
                   <Text style={styles.modalSub}>
-                    Effective Date: November 2026 · Masti Video (com.mastivideo.app)
+                    Effective Date: November 2026 · Masti Video (com.mastivideo.app2)
                   </Text>
                   <TouchableOpacity
                     onPress={openOfficialPrivacyPolicy}

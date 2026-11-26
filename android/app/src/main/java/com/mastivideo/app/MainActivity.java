@@ -73,7 +73,7 @@ public class MainActivity extends BridgeActivity {
     private static final int REQ_PERM_CAMERA = 1002;
     private static final int REQ_PERM_MIC = 1003;
     private static final int REQ_PERM_NOTIF = 1004;
-    private static final String DEFAULT_WEB_CLIENT_ID = "669297294909-goc4vvb8vdn0uqc2lv3ltlurn2vakva6.apps.googleusercontent.com";
+    private static final String DEFAULT_WEB_CLIENT_ID = "752630587269-ngjvrtso3v36ginm9jgoel9j0m67obnq.apps.googleusercontent.com";
     private int lastTopInsetDp = 0;
     private ValueCallback<Uri[]> pendingFilePathCallback = null;
     private ActivityResultLauncher<Intent> fileChooserLauncher = null;
@@ -710,7 +710,7 @@ public class MainActivity extends BridgeActivity {
                         }
                         String msg;
                         if (code == CommonStatusCodes.DEVELOPER_ERROR) {
-                            msg = "Google Sign-In SHA-1 mismatch (code 10). Add this APK keystore SHA-1 in Firebase Console for com.mastivideo.app.";
+                            msg = "Google Sign-In SHA-1 mismatch (code 10). Add this APK keystore SHA-1 in Firebase Console for com.mastivideo.app2.";
                         } else if (code == CommonStatusCodes.NETWORK_ERROR) {
                             msg = "Network error during Google Sign-In. Internet connection check karein.";
                         } else if (code == GoogleSignInStatusCodes.SIGN_IN_CURRENTLY_IN_PROGRESS) {

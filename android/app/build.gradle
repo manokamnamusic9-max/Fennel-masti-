@@ -4,7 +4,7 @@ android {
     namespace = "com.mastivideo.app"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.mastivideo.app"
+        applicationId "com.mastivideo.app2"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 3
@@ -65,6 +65,7 @@ dependencies {
 
 apply from: 'capacitor.build.gradle'
 
-if (file('google-services.json').exists()) {
+def gsFile = file('google-services.json')
+if (gsFile.exists() && gsFile.getText('UTF-8').contains('"package_name": "com.mastivideo.app2"')) {
     apply plugin: 'com.google.gms.google-services'
 }

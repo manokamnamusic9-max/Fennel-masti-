@@ -33,12 +33,12 @@ import {
 const app =
   getApps().length === 0
     ? initializeApp({
-        apiKey: 'AIzaSyCpTSbVg9OR6cnu5i4U2Iq40kAZrVBYOx4',
-        authDomain: 'masti-video-24740.firebaseapp.com',
-        projectId: 'masti-video-24740',
-        storageBucket: 'masti-video-24740.firebasestorage.app',
-        messagingSenderId: '669297294909',
-        appId: '1:669297294909:android:b75d451c103922904db454',
+        apiKey: 'AIzaSyCyvtUi-gixv0puDm3v2hWCI-P3xW-Li5s',
+        authDomain: 'masti-video-ed711.firebaseapp.com',
+        projectId: 'masti-video-ed711',
+        storageBucket: 'masti-video-ed711.firebasestorage.app',
+        messagingSenderId: '752630587269',
+        appId: '1:752630587269:android:0512d08d3fc6b7db462eec',
       })
     : getApps()[0];
 

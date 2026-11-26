@@ -64,8 +64,8 @@ const stringsXmlContent = `<?xml version='1.0' encoding='utf-8'?>
 <resources>
     <string name="app_name">Masti Video</string>
     <string name="title_activity_main">Masti Video</string>
-    <string name="package_name">com.mastivideo.app</string>
-    <string name="custom_url_scheme">com.mastivideo.app</string>
+    <string name="package_name">com.mastivideo.app2</string>
+    <string name="custom_url_scheme">com.mastivideo.app2</string>
 </resources>
 `;
 fs.writeFileSync(stringsXmlPath, stringsXmlContent, 'utf-8');
@@ -143,42 +143,42 @@ if (sdkDir) {
 const googleServicesJsonPath = path.join(appDir, 'google-services.json');
 const googleServicesJsonContent = JSON.stringify({
   project_info: {
-    project_number: '669297294909',
-    project_id: 'masti-video-24740',
-    storage_bucket: 'masti-video-24740.firebasestorage.app',
+    project_number: '752630587269',
+    project_id: 'masti-video-ed711',
+    storage_bucket: 'masti-video-ed711.firebasestorage.app',
   },
   client: [
     {
       client_info: {
-        mobilesdk_app_id: '1:669297294909:android:d2c8e57c163ab3ba4db454',
+        mobilesdk_app_id: '1:752630587269:android:0512d08d3fc6b7db462eec',
         android_client_info: {
-          package_name: 'com.mastivideo.app',
+          package_name: 'com.mastivideo.app2',
         },
       },
       oauth_client: [
         {
-          client_id: '669297294909-vp7f4k7en5cc36e081lrmsoh1q8pocn7.apps.googleusercontent.com',
+          client_id: '752630587269-gl8qj2ane8a6bkv4sdck95v4k6giqivm.apps.googleusercontent.com',
           client_type: 1,
           android_info: {
-            package_name: 'com.mastivideo.app',
+            package_name: 'com.mastivideo.app2',
             certificate_hash: '44351a644415c4e1d1c9bc8586e3d24f92edf11d',
           },
         },
         {
-          client_id: '669297294909-goc4vvb8vdn0uqc2lv3ltlurn2vakva6.apps.googleusercontent.com',
+          client_id: '752630587269-ngjvrtso3v36ginm9jgoel9j0m67obnq.apps.googleusercontent.com',
           client_type: 3,
         },
       ],
       api_key: [
         {
-          current_key: 'AIzaSyCpTSbVg9OR6cnu5i4U2Iq40kAZrVBYOx4',
+          current_key: 'AIzaSyCyvtUi-gixv0puDm3v2hWCI-P3xW-Li5s',
         },
       ],
       services: {
         appinvite_service: {
           other_platform_oauth_client: [
             {
-              client_id: '669297294909-goc4vvb8vdn0uqc2lv3ltlurn2vakva6.apps.googleusercontent.com',
+              client_id: '752630587269-ngjvrtso3v36ginm9jgoel9j0m67obnq.apps.googleusercontent.com',
               client_type: 3,
             },
           ],
