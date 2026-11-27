@@ -6,10 +6,11 @@ import {
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
   onAuthStateChanged as firebaseOnAuthStateChanged,
   RecaptchaVerifier,
   sendPasswordResetEmail,
-  setPersistence,
   signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPhoneNumber,
@@ -18,6 +19,7 @@ import {
   signOut,
 } from 'firebase/auth';
 import {
+  isCustomMasterAdminAvatar,
   isMasterCreatorAdminIdentity,
   MASTER_CREATOR_ADMIN_BIO,
   MASTER_CREATOR_ADMIN_DEFAULT_DP,
@@ -27,6 +29,7 @@ import {
   MASTER_CREATOR_ADMIN_MASTIBASE_ID,
   MASTER_CREATOR_ADMIN_USERNAME,
   readMasterAdminPermanentProfile,
+  resolveMasterAdminAvatar,
   saveMasterAdminPermanentProfile,
 } from './mastiBase';
 
@@ -44,10 +47,15 @@ const app =
 
 let _auth: ReturnType<typeof getAuth> | null = null;
 try {
-  _auth = getAuth(app);
-  void setPersistence(_auth, browserLocalPersistence).catch(() => {});
-} catch (err) {
-  console.warn('[Firebase Auth] getAuth deferred or failed:', err);
+  _auth = initializeAuth(app, {
+    persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+  });
+} catch (initErr) {
+  try {
+    _auth = getAuth(app);
+  } catch (err) {
+    console.warn('[Firebase Auth] getAuth deferred or failed:', initErr, err);
+  }
 }
 export const auth = _auth;
 
@@ -190,18 +198,18 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
       storedCore.profileImage ||
         storedProfile.profileImage ||
         savedDp ||
-        (isMasterAdmin ? permanentAdmin?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP : '') ||
+        (isMasterAdmin && permanentAdmin?.hasCustomDp ? permanentAdmin.profileImage : '') ||
         firebaseUser?.photoURL ||
         '',
     ).trim();
 
-    const validAvatar = isMasterAdmin
-      ? MASTER_CREATOR_ADMIN_DEFAULT_DP
-      : candidateAvatar &&
-        /^https?:\/\//i.test(candidateAvatar) &&
-        !/dicebear|bottts|robohash|images\.unsplash\.com\/photo-1534528741775|mb_avatar_1794937509074_6edfe27c/i.test(candidateAvatar)
-          ? candidateAvatar
-          : '';
+    const validAvatar =
+      candidateAvatar &&
+      /^https?:\/\//i.test(candidateAvatar) &&
+      !/dicebear|bottts|robohash|images\.unsplash\.com\/photo-1534528741775|mb_avatar_1794937509074_6edfe27c/i.test(candidateAvatar) &&
+      (!isMasterAdmin || isCustomMasterAdminAvatar(candidateAvatar))
+        ? candidateAvatar
+        : '';
 
     const loginBody: any = {
       firebaseUid: uid,
@@ -281,25 +289,122 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
   return runSync;
 }
 
-let currentUser: any = auth?.currentUser ? toAppUser(auth.currentUser) : null;
-let firebaseAuthResolved = Boolean(auth?.currentUser);
+const PERSISTENT_SESSION_KEY = '@masti_persistent_user';
+const EXPLICIT_LOGOUT_KEY = '@masti_explicit_logout';
+
+const isValidPersistedAppUser = (parsed: any): boolean => {
+  const uid = String(parsed?.uid || '').trim();
+  if (!uid) return false;
+  if (/^usr_(google|phone)_/.test(uid)) return false;
+  if (parsed?.email === 'google_user@gmail.com') return false;
+  return true;
+};
+
+const persistSessionSnapshot = (appUser: any) => {
+  if (!isValidPersistedAppUser(appUser)) return;
+  try {
+    const json = JSON.stringify(appUser);
+    localStorage.removeItem(EXPLICIT_LOGOUT_KEY);
+    localStorage.removeItem('@masti_just_logged_out');
+    localStorage.setItem('@masti_current_user', json);
+    localStorage.setItem(PERSISTENT_SESSION_KEY, json);
+    if (typeof window !== 'undefined' && (window as any).AndroidBridge?.saveAuthSession) {
+      (window as any).AndroidBridge.saveAuthSession(json);
+    }
+  } catch {}
+};
+
+const readPersistentSessionSnapshot = (): any | null => {
+  try {
+    if (localStorage.getItem(EXPLICIT_LOGOUT_KEY) === '1') {
+      return null;
+    }
+    const candidates = [
+      localStorage.getItem(PERSISTENT_SESSION_KEY),
+      localStorage.getItem('@masti_current_user'),
+      typeof window !== 'undefined' && (window as any).AndroidBridge?.getAuthSession
+        ? (window as any).AndroidBridge.getAuthSession()
+        : null,
+    ];
+    for (const raw of candidates) {
+      if (!raw || typeof raw !== 'string') continue;
+      try {
+        const parsed = JSON.parse(raw);
+        if (isValidPersistedAppUser(parsed)) {
+          // Ensure all mirrors stay populated
+          const normalized = JSON.stringify(parsed);
+          try {
+            localStorage.setItem('@masti_current_user', normalized);
+            localStorage.setItem(PERSISTENT_SESSION_KEY, normalized);
+          } catch {}
+          return parsed;
+        }
+      } catch {}
+    }
+  } catch {}
+  return null;
+};
+
+const clearPersistentSessionSnapshot = () => {
+  try {
+    localStorage.setItem(EXPLICIT_LOGOUT_KEY, '1');
+    localStorage.setItem('@masti_just_logged_out', '1');
+    localStorage.removeItem('@masti_current_user');
+    localStorage.removeItem(PERSISTENT_SESSION_KEY);
+    localStorage.removeItem('@masti_saved_profile_dp');
+  } catch {}
+  try {
+    if (typeof window !== 'undefined' && (window as any).AndroidBridge?.clearAuthSession) {
+      (window as any).AndroidBridge.clearAuthSession();
+    }
+  } catch {}
+};
 
 // Clean out any legacy non-Firebase fallback sessions
 try {
   const savedRaw = localStorage.getItem('@masti_current_user');
   if (savedRaw) {
     const parsed = JSON.parse(savedRaw);
-    if (
-      !parsed?.uid ||
-      /^usr_(google|phone)_/.test(String(parsed.uid)) ||
-      parsed.email === 'google_user@gmail.com'
-    ) {
+    if (!isValidPersistedAppUser(parsed)) {
       localStorage.removeItem('@masti_current_user');
     }
   }
 } catch {}
 
+let currentUser: any = auth?.currentUser ? toAppUser(auth.currentUser) : readPersistentSessionSnapshot();
+if (auth?.currentUser) {
+  persistSessionSnapshot(currentUser);
+}
+let firebaseAuthResolved = Boolean(auth?.currentUser || currentUser);
+let silentGoogleAttempted = false;
+
+const attemptNativeSilentGoogleRestore = () => {
+  if (silentGoogleAttempted || !auth || typeof window === 'undefined') return;
+  const bridge = (window as any).AndroidBridge;
+  if (!bridge || typeof bridge.silentGoogleSignIn !== 'function') return;
+  silentGoogleAttempted = true;
+  (window as any).__onNativeSilentGoogleSignInResult = async (payload: any) => {
+    try {
+      if (payload?.success && payload?.idToken && auth) {
+        const credential = GoogleAuthProvider.credential(payload.idToken);
+        await signInWithCredential(auth, credential);
+      }
+    } catch {}
+  };
+  try {
+    bridge.silentGoogleSignIn();
+  } catch {}
+};
+
 const authListeners: Array<(user: any) => void> = [];
+let lastNotifiedUid: string | null | undefined = undefined;
+
+const notifyAuthListeners = (user: any, force = false) => {
+  const nextUid = user?.uid ? String(user.uid) : null;
+  if (!force && lastNotifiedUid === nextUid) return;
+  lastNotifiedUid = nextUid;
+  authListeners.forEach((fn) => fn(user));
+};
 
 try {
   if (auth) {
@@ -308,17 +413,27 @@ try {
       if (fbUser) {
         const appUser = toAppUser(fbUser);
         currentUser = appUser;
-        try {
-          localStorage.setItem('@masti_current_user', JSON.stringify(appUser));
-        } catch {}
-        authListeners.forEach((fn) => fn(appUser));
+        persistSessionSnapshot(appUser);
+        notifyAuthListeners(appUser);
         void syncUserWithMastiBase(fbUser);
       } else {
-        currentUser = null;
-        try {
-          localStorage.removeItem('@masti_current_user');
-        } catch {}
-        authListeners.forEach((fn) => fn(null));
+        const restored = readPersistentSessionSnapshot();
+        if (restored) {
+          currentUser = restored;
+          persistSessionSnapshot(restored);
+          notifyAuthListeners(restored);
+          if (restored.providerId === 'google.com') {
+            attemptNativeSilentGoogleRestore();
+          }
+          void syncUserWithMastiBase(restored);
+        } else {
+          currentUser = null;
+          try {
+            localStorage.removeItem('@masti_current_user');
+            localStorage.removeItem(PERSISTENT_SESSION_KEY);
+          } catch {}
+          notifyAuthListeners(null);
+        }
       }
     });
   } else {
@@ -334,6 +449,9 @@ export const appAuth = {
     if (auth?.currentUser) {
       return toAppUser(auth.currentUser);
     }
+    if (!currentUser) {
+      currentUser = readPersistentSessionSnapshot();
+    }
     return currentUser;
   },
 };
@@ -342,7 +460,9 @@ export const onAuthStateChanged = (_auth: any, callback: (user: any) => void) =>
   authListeners.push(callback);
   if (firebaseAuthResolved) {
     setTimeout(() => {
-      callback(appAuth.currentUser);
+      const user = appAuth.currentUser;
+      lastNotifiedUid = user?.uid ? String(user.uid) : null;
+      callback(user);
     }, 0);
   }
   return () => {
@@ -352,7 +472,7 @@ export const onAuthStateChanged = (_auth: any, callback: (user: any) => void) =>
 };
 
 export const signOutUser = async () => {
-  const prevUser = currentUser;
+  const prevUser = appAuth.currentUser || currentUser;
   try {
     const uid = String(prevUser?.uid || auth?.currentUser?.uid || '').trim();
     const email = String(prevUser?.email || auth?.currentUser?.email || '').trim().toLowerCase();
@@ -377,12 +497,9 @@ export const signOutUser = async () => {
     }
   } catch {}
   currentUser = null;
+  silentGoogleAttempted = false;
   lastSyncAtByUid.clear();
-  try {
-    localStorage.removeItem('@masti_current_user');
-    localStorage.removeItem('@masti_saved_profile_dp');
-    localStorage.setItem('@masti_just_logged_out', '1');
-  } catch {}
+  clearPersistentSessionSnapshot();
   try {
     if (typeof window !== 'undefined' && (window as any).AndroidBridge?.signOutGoogle) {
       (window as any).AndroidBridge.signOutGoogle();
@@ -391,7 +508,7 @@ export const signOutUser = async () => {
   try {
     if (auth) await Promise.race([signOut(auth), new Promise((resolve) => setTimeout(resolve, 1000))]);
   } catch {}
-  authListeners.forEach((fn) => fn(null));
+  notifyAuthListeners(null, true);
   return { success: true };
 };
 
@@ -400,10 +517,8 @@ export const signInUser = async (user: any) => {
     return null;
   }
   currentUser = user;
-  try {
-    localStorage.setItem('@masti_current_user', JSON.stringify(user));
-  } catch {}
-  authListeners.forEach((fn) => fn(currentUser));
+  persistSessionSnapshot(user);
+  notifyAuthListeners(currentUser, true);
   return user;
 };
 
@@ -448,7 +563,14 @@ export const loadOrCreateUserProfile = async (accountIdOrUser: any, savedData?: 
     userObj?.photoURL ||
     '';
   const persistentDp = isMasterAdmin
-    ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+    ? resolveMasterAdminAvatar(
+        savedData?.profileImage,
+        storedCore?.profileImage,
+        storedUser?.profileImage,
+        storedAccountDp,
+        savedGlobalDp,
+        permanentAdmin?.profileImage,
+      )
     : rawDp && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(rawDp)
       ? rawDp
       : '';
@@ -549,10 +671,8 @@ export const completeGoogleRedirectSignIn = async () => {
     if (result?.user) {
       const appUser = toAppUser(result.user);
       currentUser = appUser;
-      try {
-        localStorage.setItem('@masti_current_user', JSON.stringify(appUser));
-      } catch {}
-      authListeners.forEach((fn) => fn(appUser));
+      persistSessionSnapshot(appUser);
+      notifyAuthListeners(appUser, true);
       void syncUserWithMastiBase(result.user);
       return { success: true, user: appUser };
     }
@@ -575,10 +695,8 @@ export const signInWithEmail = async (emailOrUser: string, pass: string) => {
     const fbUser = (await signInWithEmailAndPassword(auth, email, pass)).user;
     const appUser = toAppUser(fbUser);
     currentUser = appUser;
-    try {
-      localStorage.setItem('@masti_current_user', JSON.stringify(appUser));
-    } catch {}
-    authListeners.forEach((fn) => fn(appUser));
+    persistSessionSnapshot(appUser);
+    notifyAuthListeners(appUser, true);
     void syncUserWithMastiBase(fbUser);
     return { success: true, user: appUser };
   } catch (err: any) {
@@ -599,10 +717,8 @@ export const signUpWithEmail = async (emailInput: string, pass: string) => {
     const fbUser = (await createUserWithEmailAndPassword(auth, email, pass)).user;
     const appUser = toAppUser(fbUser);
     currentUser = appUser;
-    try {
-      localStorage.setItem('@masti_current_user', JSON.stringify(appUser));
-    } catch {}
-    authListeners.forEach((fn) => fn(appUser));
+    persistSessionSnapshot(appUser);
+    notifyAuthListeners(appUser, true);
     void syncUserWithMastiBase(fbUser);
     return { success: true, user: appUser };
   } catch (err: any) {
@@ -712,10 +828,8 @@ export const signInWithGoogle = async () => {
       const fbUser = (await signInWithCredential(auth, credential)).user;
       const appUser = toAppUser(fbUser);
       currentUser = appUser;
-      try {
-        localStorage.setItem('@masti_current_user', JSON.stringify(appUser));
-      } catch {}
-      authListeners.forEach((fn) => fn(appUser));
+      persistSessionSnapshot(appUser);
+      notifyAuthListeners(appUser, true);
       void syncUserWithMastiBase(fbUser);
       return { success: true, user: appUser };
     }
@@ -723,10 +837,8 @@ export const signInWithGoogle = async () => {
     const fbUser = (await signInWithPopup(auth, googleProvider)).user;
     const appUser = toAppUser(fbUser);
     currentUser = appUser;
-    try {
-      localStorage.setItem('@masti_current_user', JSON.stringify(appUser));
-    } catch {}
-    authListeners.forEach((fn) => fn(appUser));
+    persistSessionSnapshot(appUser);
+    notifyAuthListeners(appUser, true);
     void syncUserWithMastiBase(fbUser);
     return { success: true, user: appUser };
   } catch (err: any) {
@@ -830,10 +942,8 @@ export const confirmPhoneOtp = async (confirmation: any, code: string) => {
     }
     const appUser = toAppUser(fbUser);
     currentUser = appUser;
-    try {
-      localStorage.setItem('@masti_current_user', JSON.stringify(appUser));
-    } catch {}
-    authListeners.forEach((fn) => fn(appUser));
+    persistSessionSnapshot(appUser);
+    notifyAuthListeners(appUser, true);
     void syncUserWithMastiBase(fbUser);
     return { success: true, user: appUser };
   } catch (err: any) {
@@ -889,14 +999,13 @@ export const deleteCurrentUserAccount = async (): Promise<{
       if (email) {
         localStorage.removeItem(`@masti_uid_map_${email}`);
       }
-      localStorage.removeItem('@masti_current_user');
-      localStorage.removeItem('@masti_saved_profile_dp');
-      localStorage.setItem('@masti_just_logged_out', '1');
     } catch {}
 
     currentUser = null;
+    silentGoogleAttempted = false;
     lastSyncAtByUid.clear();
-    authListeners.forEach((fn) => fn(null));
+    clearPersistentSessionSnapshot();
+    notifyAuthListeners(null, true);
     return { success: true };
   } catch (err: any) {
     const code = String(err?.code || '').trim();

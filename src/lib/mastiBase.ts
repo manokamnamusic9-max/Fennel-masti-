@@ -151,6 +151,24 @@ export const isMasterCreatorAdminRecord = (record: any): boolean => {
   );
 };
 
+export const isDefaultMasterAdminAvatar = (url: unknown): boolean => {
+  const clean = normalizeMastiAvatarUrl(url);
+  if (!clean) return true;
+  if (
+    clean === MASTER_CREATOR_ADMIN_DEFAULT_DP ||
+    clean === MASTER_CREATOR_ADMIN_LOCAL_LOGO ||
+    /20261119_221650_1383c3ea|20261117_155140_5c092eda/i.test(clean)
+  ) {
+    return true;
+  }
+  return false;
+};
+
+export const isCustomMasterAdminAvatar = (url: unknown): boolean => {
+  const clean = normalizeMastiAvatarUrl(url);
+  return Boolean(clean) && !isDefaultMasterAdminAvatar(clean);
+};
+
 export const readMasterAdminPermanentProfile = (): Record<string, any> => {
   let stored: Record<string, any> = {};
   try {
@@ -165,10 +183,11 @@ export const readMasterAdminPermanentProfile = (): Record<string, any> => {
     }
   } catch {}
 
-  const customDp = stored.hasCustomDp
-    ? normalizeMastiAvatarUrl(stored.profileImage || stored.avatarUrl || '')
-    : '';
-  const dp = customDp || MASTER_CREATOR_ADMIN_DEFAULT_DP;
+  const storedDp = normalizeMastiAvatarUrl(stored.profileImage || stored.avatarUrl || stored.avatar || '');
+  const hasCustomDp = Boolean(
+    isCustomMasterAdminAvatar(storedDp) && stored.hasCustomDp !== false,
+  );
+  const dp = hasCustomDp ? storedDp : MASTER_CREATOR_ADMIN_DEFAULT_DP;
   const socialLinks = {
     website: String(stored.socialLinks?.website || ''),
     youtube: String(stored.youtube ?? stored.socialLinks?.youtube ?? ''),
@@ -190,6 +209,7 @@ export const readMasterAdminPermanentProfile = (): Record<string, any> => {
     username: MASTER_CREATOR_ADMIN_USERNAME,
     userName: MASTER_CREATOR_ADMIN_HANDLE,
     bio,
+    hasCustomDp,
     profileImage: dp,
     avatarUrl: dp,
     avatar: dp,
@@ -208,12 +228,42 @@ export const readMasterAdminPermanentProfile = (): Record<string, any> => {
   };
 };
 
+export const resolveMasterAdminAvatar = (...candidates: unknown[]): string => {
+  for (const cand of candidates) {
+    const clean = normalizeMastiAvatarUrl(cand);
+    if (isCustomMasterAdminAvatar(clean)) {
+      return clean;
+    }
+  }
+  const permanent = readMasterAdminPermanentProfile();
+  if (permanent.hasCustomDp && isCustomMasterAdminAvatar(permanent.profileImage)) {
+    return permanent.profileImage;
+  }
+  return MASTER_CREATOR_ADMIN_DEFAULT_DP;
+};
+
 export const saveMasterAdminPermanentProfile = (patch: Record<string, any> = {}) => {
   const current = readMasterAdminPermanentProfile();
-  const nextDp =
-    normalizeMastiAvatarUrl(patch.profileImage || patch.avatarUrl || patch.avatar || '') ||
-    current.profileImage ||
-    MASTER_CREATOR_ADMIN_DEFAULT_DP;
+  const incomingDp = normalizeMastiAvatarUrl(
+    patch.profileImage || patch.avatarUrl || patch.avatar || '',
+  );
+  const explicitResetToDefault = patch.hasCustomDp === false;
+  let nextDp: string;
+  let nextHasCustomDp: boolean;
+
+  if (explicitResetToDefault) {
+    nextDp = MASTER_CREATOR_ADMIN_DEFAULT_DP;
+    nextHasCustomDp = false;
+  } else if (isCustomMasterAdminAvatar(incomingDp)) {
+    nextDp = incomingDp;
+    nextHasCustomDp = true;
+  } else if (current.hasCustomDp && isCustomMasterAdminAvatar(current.profileImage)) {
+    nextDp = current.profileImage;
+    nextHasCustomDp = true;
+  } else {
+    nextDp = incomingDp || current.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP;
+    nextHasCustomDp = isCustomMasterAdminAvatar(nextDp);
+  }
   const nextBio =
     typeof patch.bio === 'string' && patch.bio.trim()
       ? patch.bio.trim()
@@ -238,6 +288,7 @@ export const saveMasterAdminPermanentProfile = (patch: Record<string, any> = {})
     username: MASTER_CREATOR_ADMIN_USERNAME,
     userName: MASTER_CREATOR_ADMIN_HANDLE,
     bio: nextBio,
+    hasCustomDp: nextHasCustomDp,
     profileImage: nextDp,
     avatarUrl: nextDp,
     avatar: nextDp,
@@ -761,7 +812,7 @@ export const getCachedMastiBaseFeedSync = (): any[] => {
         );
         const isAdminItem = isMasterCreatorAdminRecord(item);
         const resolvedAvatar = isAdminItem
-          ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+          ? resolveMasterAdminAvatar(cleanAvatar)
           : cleanAvatar;
         const savedMeta = findSavedSongMetadataForItem(item, songMetaMap);
         const savedQualityMeta = findSavedVideoQualitiesForItem(item, qualitiesMap);
@@ -975,7 +1026,7 @@ export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) 
           const isAdminItem = isMasterCreatorAdminRecord(item);
           const permanentAdmin = isAdminItem ? readMasterAdminPermanentProfile() : null;
           const resolvedAdminAvatar = isAdminItem
-            ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+            ? resolveMasterAdminAvatar(cleanProfileAvatar, permanentAdmin?.profileImage)
             : cleanProfileAvatar;
           const resolvedDisplayName = isAdminItem
             ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
@@ -1206,8 +1257,8 @@ export const getMastiBaseComments = async (videoId: string) => {
                 userId: MASTER_CREATOR_ADMIN_HANDLE,
                 user: MASTER_CREATOR_ADMIN_HANDLE,
                 username: MASTER_CREATOR_ADMIN_USERNAME,
-                avatar: normalizeMastiAvatarUrl(comment?.avatar || comment?.userAvatar) || permanentAdmin?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP,
-                userAvatar: normalizeMastiAvatarUrl(comment?.userAvatar || comment?.avatar) || permanentAdmin?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP,
+                avatar: resolveMasterAdminAvatar(comment?.avatar, comment?.userAvatar, permanentAdmin?.profileImage),
+                userAvatar: resolveMasterAdminAvatar(comment?.userAvatar, comment?.avatar, permanentAdmin?.profileImage),
               }
             : {}),
           isVerified: isAdminComment
@@ -2183,7 +2234,7 @@ export const getMastiBaseNotifications = async (ownerId?: string) => {
       ? MASTER_CREATOR_ADMIN_HANDLE
       : displayFromId;
     const finalActorAvatar = isAdminActor
-      ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+      ? resolveMasterAdminAvatar(cleanAvatar)
       : cleanAvatar;
 
     seenIds.add(id);
@@ -2772,7 +2823,7 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
     };
   }
   try {
-    const res = await fetch(`${API_BASE}/api/v1/social/user/${encodeURIComponent(queryIdentifier)}/synced-profile`, {
+    const res = await fetch(`${API_BASE}/api/v1/social/user/${encodeURIComponent(queryIdentifier)}/synced-profile?_t=${Date.now()}`, {
       headers: apiHeaders(),
       cache: 'no-store',
     });
@@ -2822,7 +2873,7 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
       const monetizationEnabled = parseMastiBaseMonetizationFlag(rawMonetization || rootData || data);
 
       const finalAvatar = isAdminProfile
-        ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+        ? resolveMasterAdminAvatar(cleanAvatar, permanentAdmin?.profileImage)
         : cleanAvatar;
       const remoteSocial = userObj.socialLinks || profileObj.socialLinks || rootData.socialLinks || data.socialLinks || {};
       const finalSocialLinks = isAdminProfile
@@ -3135,6 +3186,7 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
         saveMasterAdminPermanentProfile({
           bio: finalBio,
           profileImage: finalAvatar,
+          ...(isCustomMasterAdminAvatar(finalAvatar) ? { hasCustomDp: true } : {}),
           socialLinks: finalSocialLinks,
           followersCount: resolvedProfile.followersCount,
           followingCount: resolvedProfile.followingCount,
@@ -3282,11 +3334,13 @@ export const syncMastiBaseUser = async (profileData: {
     ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
     : String(profileData.name || '').trim();
   const cleanAvatar = normalizeMastiAvatarUrl(
-    profileData.avatarUrl || profileData.profileImage || (isAdminSync ? permanentAdmin?.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP : '')
+    profileData.avatarUrl ||
+      profileData.profileImage ||
+      (isAdminSync && permanentAdmin?.hasCustomDp ? permanentAdmin.profileImage : '')
   );
   const validRemoteAvatar = cleanAvatar && /^https?:\/\//i.test(cleanAvatar) && !/images\.unsplash\.com\/photo-1534528741775/i.test(cleanAvatar)
     ? cleanAvatar
-    : (isAdminSync ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '');
+    : '';
   // MastiBash's mutable display/handle field is user.name (updated via userName in social/user/sync
   // and name in email-sync). For the master admin account we always preserve "Masti Video Official".
   const mastiBashUserLabel = isAdminSync
@@ -3404,10 +3458,14 @@ export const syncMastiBaseUser = async (profileData: {
     const finalAvatar = normalizeMastiAvatarUrl(
       (syncSucceeded ? validRemoteAvatar : '') || resolvedUser?.avatarUrl || ''
     );
+    const resolvedAdminSyncAvatar = isAdminSync
+      ? resolveMasterAdminAvatar(validRemoteAvatar, finalAvatar, cleanAvatar, permanentAdmin?.profileImage)
+      : finalAvatar;
     if (isAdminSync) {
       saveMasterAdminPermanentProfile({
         bio: String(profileData.bio || '').trim() || resolvedUser?.bio || permanentAdmin?.bio || MASTER_CREATOR_ADMIN_BIO,
-        profileImage: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+        profileImage: resolvedAdminSyncAvatar,
+        ...(isCustomMasterAdminAvatar(resolvedAdminSyncAvatar) ? { hasCustomDp: true } : {}),
         socialLinks: profileData.socialLinks || resolvedUser?.socialLinks || permanentAdmin?.socialLinks || {},
       });
       saveMastiBaseUidMapping(MASTER_CREATOR_ADMIN_LEGACY_ALIASES, {
@@ -3437,8 +3495,8 @@ export const syncMastiBaseUser = async (profileData: {
       name: isAdminSync ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (resolvedUser?.name || mastiBashUserLabel),
       username: isAdminSync ? MASTER_CREATOR_ADMIN_USERNAME : (cleanHandle || resolvedUser?.username || ''),
       userId: isAdminSync ? MASTER_CREATOR_ADMIN_HANDLE : (handleWithAt || mastiBashUserLabel),
-      avatarUrl: isAdminSync ? MASTER_CREATOR_ADMIN_DEFAULT_DP : finalAvatar,
-      profileImage: isAdminSync ? MASTER_CREATOR_ADMIN_DEFAULT_DP : finalAvatar,
+      avatarUrl: resolvedAdminSyncAvatar,
+      profileImage: resolvedAdminSyncAvatar,
       bio: isAdminSync
         ? (String(profileData.bio || '').trim() || resolvedUser?.bio || permanentAdmin?.bio || MASTER_CREATOR_ADMIN_BIO)
         : (resolvedUser?.bio ?? profileData.bio ?? ''),
@@ -3449,18 +3507,22 @@ export const syncMastiBaseUser = async (profileData: {
   } catch (err) {
     console.warn('[MastiBase API] Auth sync failed:', err);
   }
+  const offlineFallbackAvatar = isAdminSync
+    ? resolveMasterAdminAvatar(validRemoteAvatar, cleanAvatar, permanentAdmin?.profileImage)
+    : (validRemoteAvatar || cleanAvatar);
   return {
     success: false,
     id: resolvedMastiBaseId || email,
     mastiBaseUserId: resolvedMastiBaseId || undefined,
     email,
-    name: mastiBashUserLabel,
-    username: cleanHandle,
-    userId: handleWithAt,
-    avatarUrl: validRemoteAvatar,
-    profileImage: validRemoteAvatar,
-    bio: profileData.bio ?? '',
-    socialLinks: profileData.socialLinks || {},
+    name: isAdminSync ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : mastiBashUserLabel,
+    username: isAdminSync ? MASTER_CREATOR_ADMIN_USERNAME : cleanHandle,
+    userId: isAdminSync ? MASTER_CREATOR_ADMIN_HANDLE : handleWithAt,
+    avatarUrl: offlineFallbackAvatar,
+    profileImage: offlineFallbackAvatar,
+    bio: isAdminSync ? (String(profileData.bio || '').trim() || permanentAdmin?.bio || MASTER_CREATOR_ADMIN_BIO) : (profileData.bio ?? ''),
+    ...(isAdminSync ? { isVerified: true } : {}),
+    socialLinks: profileData.socialLinks || permanentAdmin?.socialLinks || {},
     profile: profileData,
   };
 };
@@ -3495,7 +3557,7 @@ export const searchMastiBase = async (q: string, type = 'all') => {
       const normalizedUsers = rawUsers.map((u: any) => {
         if (isMasterCreatorAdminRecord(u)) {
           const perm = readMasterAdminPermanentProfile();
-          const avatar = MASTER_CREATOR_ADMIN_DEFAULT_DP;
+          const avatar = resolveMasterAdminAvatar(u?.avatarUrl, u?.profileImage, perm?.profileImage);
           return {
             ...u,
             id: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
@@ -3537,7 +3599,7 @@ export const searchMastiBase = async (q: string, type = 'all') => {
         videos: rawVideos.map((v: any) => {
           const isAdminVideo = isMasterCreatorAdminRecord(v);
           const avatar = isAdminVideo
-            ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+            ? resolveMasterAdminAvatar(v?.profile?.avatarUrl, v?.profileImage, v?.avatarUrl)
             : v?.profile?.avatarUrl;
           return {
             ...v,
@@ -3711,7 +3773,7 @@ export const getMastiBaseChatNotifications = async (
       raw.actorAvatar || raw.senderAvatar || raw.fromProfilePic || raw.avatar || raw.profilePic || '',
     );
     const peerAvatar = isAdminPeer
-      ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+      ? resolveMasterAdminAvatar(rawPeerAvatar, permanentAdminPeer?.profileImage)
       : rawPeerAvatar;
     const createdAt = String(raw.createdAt || raw.updatedAt || new Date().toISOString());
     const lastMessage = String(raw.message || raw.text || raw.comment || '').trim();
@@ -3867,7 +3929,7 @@ export const getMastiBaseChatConversation = async (user1: string, user2: string)
           ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
           : String(m?.senderName || m?.userName || ''),
         senderAvatar: isAdminMsg
-          ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+          ? resolveMasterAdminAvatar(rawSenderAvatar, adminPerm?.profileImage)
           : rawSenderAvatar,
         receiverId: String(m?.receiverId || m?.recipientId || ''),
         text: String(m?.text ?? m?.message ?? ''),

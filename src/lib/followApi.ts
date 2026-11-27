@@ -6,6 +6,31 @@ const normKey = (v: any): string =>
     .replace(/^@+/, '')
     .toLowerCase();
 
+const recentLocalFollowWriteAt = new Map<string, number>();
+const LOCAL_FOLLOW_GRACE_MS = 4500;
+
+export const markRecentLocalFollow = (followerKey: string, followeeKey: string) => {
+  const fk = normKey(followerKey);
+  const tk = normKey(followeeKey);
+  if (!fk || !tk) return;
+  recentLocalFollowWriteAt.set(`${fk}__${tk}`, Date.now());
+};
+
+const isRecordInRecentLocalGrace = (fKeys: string[], tKeys: string[], id?: string): boolean => {
+  const now = Date.now();
+  if (id) {
+    const ts = recentLocalFollowWriteAt.get(normKey(id));
+    if (ts && now - ts < LOCAL_FOLLOW_GRACE_MS) return true;
+  }
+  for (const fk of fKeys) {
+    for (const tk of tKeys) {
+      const ts = recentLocalFollowWriteAt.get(`${fk}__${tk}`);
+      if (ts && now - ts < LOCAL_FOLLOW_GRACE_MS) return true;
+    }
+  }
+  return false;
+};
+
 export async function sanitizeLocalFollowsCollection(db: any, ownerIdentities: string[]) {
   try {
     const ownerSet = new Set((ownerIdentities ?? []).map(normKey).filter(Boolean));
@@ -252,7 +277,10 @@ export async function reconcileMastiBaseFollowsInLocalStore(
         return;
       }
 
-      if (hasFollowLists && data.source === 'mastibase') {
+      if (hasFollowLists) {
+        if (isRecordInRecentLocalGrace(fKeys, tKeys, id)) {
+          return;
+        }
         const matchingDesired = Array.from(desiredByDocId.entries()).find(
           ([, entry]) =>
             entry.fKeys.some((k) => fKeys.includes(k)) &&

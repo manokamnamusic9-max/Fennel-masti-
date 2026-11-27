@@ -1,5 +1,4 @@
 import {
-  MASTER_CREATOR_ADMIN_DEFAULT_DP,
   MASTER_CREATOR_ADMIN_DISPLAY_NAME,
   MASTER_CREATOR_ADMIN_EMAIL,
   MASTER_CREATOR_ADMIN_HANDLE,
@@ -11,6 +10,7 @@ import {
   isPlaceholderActorValue,
   lookupMastiBaseUser,
   normalizeMastiAvatarUrl,
+  resolveMasterAdminAvatar,
   saveMastiBaseUidMapping,
   sendMastiBaseChatMessage,
 } from './mastiBase';
@@ -573,7 +573,7 @@ const dedupeConversationSummaries = (
         peerName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
         peerUserId: MASTER_CREATOR_ADMIN_HANDLE,
         peerEmail: MASTER_CREATOR_ADMIN_EMAIL,
-        peerAvatar: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+        peerAvatar: resolveMasterAdminAvatar(conv.peerAvatar),
       };
     })
     .sort(
@@ -961,7 +961,7 @@ export const getDirectChatMessages = async (
             ? String(m.senderName)
             : normSender || senderRaw),
       senderAvatar: isAdminSender
-        ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+        ? resolveMasterAdminAvatar(m.senderAvatar)
         : normalizeMastiAvatarUrl(m.senderAvatar || ''),
       recipientId: normRecipient,
       recipientAliases: Array.isArray(m.recipientAliases) ? m.recipientAliases : undefined,
@@ -969,7 +969,7 @@ export const getDirectChatMessages = async (
         ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
         : (m.recipientName ? String(m.recipientName) : undefined),
       recipientAvatar: isAdminRecipient
-        ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+        ? resolveMasterAdminAvatar(m.recipientAvatar)
         : normalizeMastiAvatarUrl(m.recipientAvatar || ''),
       text,
       createdAt,
@@ -1455,6 +1455,7 @@ export type RealtimeChatEvent =
   | { type: 'chat:read'; conversationId: string; readerAliases: string[] }
   | { type: 'presence:snapshot'; onlineAliases: string[] }
   | { type: 'presence:update'; aliases: string[]; isOnline: boolean }
+  | { type: 'follow:updated'; isFollowing?: boolean; followerAliases?: string[]; followeeAliases?: string[] }
   | { type: 'reconnected' };
 
 let wsSocket: WebSocket | null = null;
@@ -1570,6 +1571,13 @@ const ensureWebSocketConnected = () => {
             type: 'presence:update',
             aliases: Array.isArray(data.aliases) ? data.aliases : [],
             isOnline: Boolean(data.isOnline),
+          });
+        } else if (data.type === 'follow:updated') {
+          emitRealtimeEvent({
+            type: 'follow:updated',
+            isFollowing: typeof data.isFollowing === 'boolean' ? data.isFollowing : undefined,
+            followerAliases: Array.isArray(data.followerAliases) ? data.followerAliases : [],
+            followeeAliases: Array.isArray(data.followeeAliases) ? data.followeeAliases : [],
           });
         }
       } catch {}

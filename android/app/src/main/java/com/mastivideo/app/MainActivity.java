@@ -9,6 +9,7 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Color;
@@ -74,6 +75,9 @@ public class MainActivity extends BridgeActivity {
     private static final int REQ_PERM_MIC = 1003;
     private static final int REQ_PERM_NOTIF = 1004;
     private static final String DEFAULT_WEB_CLIENT_ID = "752630587269-ngjvrtso3v36ginm9jgoel9j0m67obnq.apps.googleusercontent.com";
+    private static final String AUTH_PREFS_NAME = "masti_auth_prefs";
+    private static final String AUTH_SESSION_KEY = "persisted_auth_user";
+    private static final String AUTH_EXPLICIT_LOGOUT_KEY = "explicit_logout";
     private int lastTopInsetDp = 0;
     private ValueCallback<Uri[]> pendingFilePathCallback = null;
     private ActivityResultLauncher<Intent> fileChooserLauncher = null;
@@ -317,6 +321,110 @@ public class MainActivity extends BridgeActivity {
                 }
             } catch (Exception ignored) {}
         }
+
+        @JavascriptInterface
+        public boolean silentGoogleSignIn() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        GoogleSignInClient client = buildGoogleSignInClient();
+                        if (client == null) {
+                            dispatchSilentGoogleResultToWeb(false, "", "", "", "");
+                            return;
+                        }
+                        client.silentSignIn().addOnCompleteListener(MainActivity.this, new OnCompleteListener<GoogleSignInAccount>() {
+                            @Override
+                            public void onComplete(@NonNull Task<GoogleSignInAccount> task) {
+                                try {
+                                    GoogleSignInAccount account = task.getResult(ApiException.class);
+                                    String idToken = account != null ? account.getIdToken() : null;
+                                    if (account != null && idToken != null && !idToken.trim().isEmpty()) {
+                                        dispatchSilentGoogleResultToWeb(
+                                            true,
+                                            idToken,
+                                            account.getEmail() != null ? account.getEmail() : "",
+                                            account.getDisplayName() != null ? account.getDisplayName() : "",
+                                            account.getPhotoUrl() != null ? account.getPhotoUrl().toString() : ""
+                                        );
+                                        return;
+                                    }
+                                } catch (Exception ignored) {}
+                                dispatchSilentGoogleResultToWeb(false, "", "", "", "");
+                            }
+                        });
+                    } catch (Exception ignored) {
+                        dispatchSilentGoogleResultToWeb(false, "", "", "", "");
+                    }
+                }
+            });
+            return true;
+        }
+
+        @JavascriptInterface
+        public void saveAuthSession(final String userJson) {
+            try {
+                if (userJson == null || userJson.trim().isEmpty()) return;
+                SharedPreferences prefs = getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit()
+                    .putString(AUTH_SESSION_KEY, userJson)
+                    .putBoolean(AUTH_EXPLICIT_LOGOUT_KEY, false)
+                    .apply();
+            } catch (Exception ignored) {}
+        }
+
+        @JavascriptInterface
+        public String getAuthSession() {
+            try {
+                SharedPreferences prefs = getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+                if (prefs.getBoolean(AUTH_EXPLICIT_LOGOUT_KEY, false)) {
+                    return "";
+                }
+                String stored = prefs.getString(AUTH_SESSION_KEY, "");
+                return stored != null ? stored : "";
+            } catch (Exception ignored) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void clearAuthSession() {
+            try {
+                SharedPreferences prefs = getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+                prefs.edit()
+                    .remove(AUTH_SESSION_KEY)
+                    .putBoolean(AUTH_EXPLICIT_LOGOUT_KEY, true)
+                    .apply();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private void dispatchSilentGoogleResultToWeb(
+        final boolean success,
+        final String idToken,
+        final String email,
+        final String displayName,
+        final String photoUrl
+    ) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject payload = new JSONObject();
+                    payload.put("success", success);
+                    payload.put("idToken", idToken != null ? idToken : "");
+                    payload.put("email", email != null ? email : "");
+                    payload.put("displayName", displayName != null ? displayName : "");
+                    payload.put("photoUrl", photoUrl != null ? photoUrl : "");
+                    if (bridge != null && bridge.getWebView() != null) {
+                        String js = "try{window.__onNativeSilentGoogleSignInResult&&window.__onNativeSilentGoogleSignInResult("
+                            + payload.toString()
+                            + ");}catch(e){}";
+                        bridge.getWebView().evaluateJavascript(js, null);
+                    }
+                } catch (Exception ignored) {}
+            }
+        });
     }
 
     private String resolveGoogleWebClientId() {
@@ -970,6 +1078,22 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         applyEdgeToEdgeCutoutMode();
         ViewCompat.requestApplyInsets(getWindow().getDecorView());
+    }
+
+    @Override
+    public void onPause() {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {}
+        super.onPause();
+    }
+
+    @Override
+    public void onStop() {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {}
+        super.onStop();
     }
 
     @Override

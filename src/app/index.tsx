@@ -113,9 +113,11 @@ import {
   MASTER_CREATOR_ADMIN_BIO,
   MASTER_CREATOR_ADMIN_DEFAULT_DP,
   MASTER_CREATOR_ADMIN_LEGACY_ALIASES,
+  isCustomMasterAdminAvatar,
   isMasterCreatorAdminIdentity,
   isMasterCreatorAdminRecord,
   readMasterAdminPermanentProfile,
+  resolveMasterAdminAvatar,
   saveMasterAdminPermanentProfile,
 } from '../lib/mastiBase';
 import {
@@ -127,6 +129,7 @@ import {
 import {
   fetchServerFollows,
   hydrateFollowsIntoLocalStore,
+  markRecentLocalFollow,
   migrateFollowOwnerIdentity,
   migrateLocalFollowsToServer,
   reconcileMastiBaseFollowsInLocalStore,
@@ -412,8 +415,8 @@ const buildProfileCoreRecord = (accountId: string, values: Record<string, any>) 
   }
   if (
     typeof values.profileImage === 'string' &&
-    values.profileImage.length <= 8192 &&
-    !/^data:image\//i.test(values.profileImage)
+    ((/^data:image\//i.test(values.profileImage) && values.profileImage.length <= 140_000) ||
+      (!/^data:image\//i.test(values.profileImage) && values.profileImage.length <= 8192))
   ) {
     record.profileImage = values.profileImage;
   }
@@ -2024,23 +2027,33 @@ const BottomNav = ({ activeScreen, handleHomePress, setShowFriends, setShowInbox
           currentUid,
           appAuth.currentUser?.email,
         );
-        const navDp = (profileImage && !/dicebear|bottts|robohash/i.test(profileImage))
-          ? profileImage
-          : (() => {
-              try {
-                if (typeof window === 'undefined') return '';
-                const perAcc = currentUid ? localStorage.getItem(`@masti_profile_dp_${currentUid}`) : null;
-                if (perAcc && !/dicebear|bottts|robohash/i.test(perAcc)) return perAcc;
-                const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
-                const s = (currentUid && (!lastDpUid || lastDpUid === currentUid))
-                  ? localStorage.getItem('@masti_saved_profile_dp')
-                  : null;
-                if (s && !/dicebear|bottts|robohash/i.test(s)) return s;
-                return isCurrentAdmin ? (readMasterAdminPermanentProfile().profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP) : '';
-              } catch {
-                return isCurrentAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : '';
-              }
-            })();
+        const navDp = (() => {
+          const cleanStateDp =
+            profileImage && !/dicebear|bottts|robohash/i.test(profileImage) ? profileImage : '';
+          try {
+            if (typeof window === 'undefined') {
+              return isCurrentAdmin ? resolveMasterAdminAvatar(cleanStateDp) : cleanStateDp;
+            }
+            const perAcc = currentUid ? localStorage.getItem(`@masti_profile_dp_${currentUid}`) : null;
+            const cleanPerAcc = perAcc && !/dicebear|bottts|robohash/i.test(perAcc) ? perAcc : '';
+            const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+            const s = (currentUid && (!lastDpUid || lastDpUid === currentUid))
+              ? localStorage.getItem('@masti_saved_profile_dp')
+              : null;
+            const cleanGlobal = s && !/dicebear|bottts|robohash/i.test(s) ? s : '';
+            if (isCurrentAdmin) {
+              return resolveMasterAdminAvatar(
+                cleanStateDp,
+                cleanPerAcc,
+                cleanGlobal,
+                readMasterAdminPermanentProfile().profileImage,
+              );
+            }
+            return cleanStateDp || cleanPerAcc || cleanGlobal || '';
+          } catch {
+            return isCurrentAdmin ? resolveMasterAdminAvatar(cleanStateDp) : cleanStateDp;
+          }
+        })();
         if (navDp) {
           return (
             <View style={{
@@ -3434,6 +3447,10 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const searchQueryRef = useRef('');
   const liveOwnFollowCountsRef = useRef({ followers: 0, following: 0 });
   const remoteMastiBaseFollowCountsRef = useRef({ followers: 0, following: 0 });
+  const hasRemoteFollowListsRef = useRef(false);
+  const lastLocalFollowActionAtRef = useRef(0);
+  const ownStatusRefreshInFlightRef = useRef<Promise<void> | null>(null);
+  const lastOwnStatusRefreshAtRef = useRef(0);
   const [activeTab, setActiveTab] = useState(false);
   // When a profile-grid video is opened, keep the player scoped to that
   // profile instead of continuing through the global For You feed.
@@ -3867,15 +3884,21 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       const cur = curRaw ? JSON.parse(curRaw) : null;
       if (!cur?.uid) return '';
       const perAcc = localStorage.getItem(`@masti_profile_dp_${cur.uid}`);
-      if (perAcc && !/dicebear|bottts|robohash/i.test(perAcc)) return perAcc;
+      const cleanPerAcc = perAcc && !/dicebear|bottts|robohash/i.test(perAcc) ? perAcc : '';
       const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
       const saved = (!lastDpUid || lastDpUid === cur.uid)
         ? localStorage.getItem('@masti_saved_profile_dp')
         : null;
-      if (saved && !/dicebear|bottts|robohash/i.test(saved)) return saved;
+      const cleanSaved = saved && !/dicebear|bottts|robohash/i.test(saved) ? saved : '';
       if (isMasterCreatorAdminIdentity(cur.uid, cur.email)) {
-        return MASTER_CREATOR_ADMIN_DEFAULT_DP;
+        return resolveMasterAdminAvatar(
+          cleanPerAcc,
+          cleanSaved,
+          readMasterAdminPermanentProfile().profileImage,
+        );
       }
+      if (cleanPerAcc) return cleanPerAcc;
+      if (cleanSaved) return cleanSaved;
     } catch {}
     return '';
   });
@@ -3885,6 +3908,34 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const profileImageBeforeUploadRef = useRef<string | null>(null);
   const profilePhotoSyncRetryRef = useRef<string | null>(null);
   const [isSavingProfile, setIsSavingProfile] = useState(false);
+  const profileImageRef = useRef(profileImage);
+  profileImageRef.current = profileImage;
+  const profileImageUploadUriRef = useRef(profileImageUploadUri);
+  profileImageUploadUriRef.current = profileImageUploadUri;
+  const profileImageSyncPendingRef = useRef(profileImageSyncPending);
+  profileImageSyncPendingRef.current = profileImageSyncPending;
+  const editProfileRef = useRef(editProfile);
+  editProfileRef.current = editProfile;
+  const isSavingProfileRef = useRef(isSavingProfile);
+  isSavingProfileRef.current = isSavingProfile;
+  const lastLocalDpSaveAtRef = useRef<number>(0);
+  const latestPickedAvatarUriRef = useRef<string>('');
+  const inFlightAvatarUploadsRef = useRef<Map<string, Promise<any>>>(new Map());
+  const uploadProfileImageDeduped = useCallback(
+    (uri: string, emailArg?: string, identity?: any) => {
+      const key = `${String(identity?.accountId || identity?.firebaseUid || emailArg || '')}:${uri}`;
+      const existing = inFlightAvatarUploadsRef.current.get(key);
+      if (existing) return existing;
+      const promise = uploadProfileImageToMastiBash(uri, emailArg, identity).finally(() => {
+        if (inFlightAvatarUploadsRef.current.get(key) === promise) {
+          inFlightAvatarUploadsRef.current.delete(key);
+        }
+      });
+      inFlightAvatarUploadsRef.current.set(key, promise);
+      return promise;
+    },
+    [],
+  );
   const [showWithdrawalRequest, setShowWithdrawalRequest] = useState(false);
   const [withdrawalAmount, setWithdrawalAmount] = useState('');
   const [withdrawalBankName, setWithdrawalBankName] = useState('');
@@ -3939,6 +3990,28 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const [youtube, setYoutube] = useState("");
   const [facebook, setFacebook] = useState("");
   const [instagram, setInstagram] = useState("");
+  const latestProfileFieldsRef = useRef({
+    name,
+    userId,
+    bio,
+    instagram,
+    youtube,
+    facebook,
+    mastiBaseUserId,
+    editProfile,
+    isSavingProfile,
+  });
+  latestProfileFieldsRef.current = {
+    name,
+    userId,
+    bio,
+    instagram,
+    youtube,
+    facebook,
+    mastiBaseUserId,
+    editProfile,
+    isSavingProfile,
+  };
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState("");
@@ -4100,7 +4173,13 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   // MastiBase owns per-user verification. Refresh the signed-in creator's
   // status across app focus, foreground resume, and own-profile opens so admin
   // blue-tick changes appear on the user's own phone without needing relogin.
-  const refreshOwnMastiBaseStatus = useCallback(async () => {
+  const refreshOwnMastiBaseStatus = useCallback(async (force = false) => {
+    if (ownStatusRefreshInFlightRef.current) {
+      return ownStatusRefreshInFlightRef.current;
+    }
+    if (!force && Date.now() - lastOwnStatusRefreshAtRef.current < 800) {
+      return;
+    }
     const accountId = appAuth.currentUser?.uid || '';
     const authEmail = appAuth.currentUser?.email?.trim().toLowerCase() || '';
     let cachedCore: Record<string, any> = {};
@@ -4120,6 +4199,8 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
 
     if (!accountId && !effectiveEmail && !effectiveBackendUserId) return;
 
+    const runRefresh = (async () => {
+    lastOwnStatusRefreshAtRef.current = Date.now();
     try {
       const profile: any = await resolveOwnMastiBaseProfile({
         mastiBaseUserId: effectiveBackendUserId || undefined,
@@ -4198,6 +4279,39 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         } catch {}
       }
 
+      const followersCount = mastiBaseCount(profile.followersCount);
+      const followingCount = mastiBaseCount(profile.followingCount);
+      const hydratedMastiFollowersCount = profile.hasFollowLists
+        ? (Array.isArray(profile.followers) ? profile.followers.length : 0)
+        : (followersCount ?? 0);
+      const hydratedMastiFollowingCount = profile.hasFollowLists
+        ? (Array.isArray(profile.following) ? profile.following.length : 0)
+        : (followingCount ?? 0);
+      if (profile.hasFollowLists) {
+        hasRemoteFollowListsRef.current = true;
+      }
+      if (
+        followersCount !== undefined &&
+        followersCount !== 1420 &&
+        followersCount !== 1421
+      ) {
+        const nextFollowersCount = Math.max(0, hydratedMastiFollowersCount);
+        remoteMastiBaseFollowCountsRef.current.followers = nextFollowersCount;
+        liveOwnFollowCountsRef.current.followers = nextFollowersCount;
+        setOwnFollowers((prev) => (prev === nextFollowersCount ? prev : nextFollowersCount));
+      }
+      if (
+        followingCount !== undefined &&
+        followingCount !== 156
+      ) {
+        const nextFollowingCount = Math.max(0, hydratedMastiFollowingCount);
+        remoteMastiBaseFollowCountsRef.current.following = nextFollowingCount;
+        if (Date.now() - lastLocalFollowActionAtRef.current >= 4500) {
+          liveOwnFollowCountsRef.current.following = nextFollowingCount;
+          setOwnFollowingCount((prev) => (prev === nextFollowingCount ? prev : nextFollowingCount));
+        }
+      }
+
       await reconcileMastiBaseFollowsInLocalStore(
         db,
         [
@@ -4217,38 +4331,6 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         profile,
         explicitUnfollowedKeysRef.current,
       );
-
-      const followersCount = mastiBaseCount(profile.followersCount);
-      const followingCount = mastiBaseCount(profile.followingCount);
-      const hydratedMastiFollowersCount = profile.hasFollowLists
-        ? (Array.isArray(profile.followers) ? profile.followers.length : 0)
-        : (followersCount ?? 0);
-      const hydratedMastiFollowingCount = profile.hasFollowLists
-        ? (Array.isArray(profile.following) ? profile.following.length : 0)
-        : (followingCount ?? 0);
-      if (
-        followersCount !== undefined &&
-        followersCount !== 1420 &&
-        followersCount !== 1421
-      ) {
-        remoteMastiBaseFollowCountsRef.current.followers = Math.max(0, hydratedMastiFollowersCount);
-        const mergedFollowers = Math.max(
-          liveOwnFollowCountsRef.current.followers,
-          remoteMastiBaseFollowCountsRef.current.followers,
-        );
-        setOwnFollowers((prev) => (prev === mergedFollowers ? prev : mergedFollowers));
-      }
-      if (
-        followingCount !== undefined &&
-        followingCount !== 156
-      ) {
-        remoteMastiBaseFollowCountsRef.current.following = Math.max(0, hydratedMastiFollowingCount);
-        const mergedFollowing = Math.max(
-          liveOwnFollowCountsRef.current.following,
-          remoteMastiBaseFollowCountsRef.current.following,
-        );
-        setOwnFollowingCount((prev) => (prev === mergedFollowing ? prev : mergedFollowing));
-      }
       if (Array.isArray(profile.likedMediaIds) && profile.likedMediaIds.length > 0) {
         setLikedVideos((prev) => {
           let changed = false;
@@ -4273,6 +4355,59 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         if (!facebook.trim() && profile.socialLinks.facebook) setFacebook(String(profile.socialLinks.facebook).trim());
       }
 
+      const isMasterAdminRefresh = isMasterCreatorAdminIdentity(
+        accountId,
+        effectiveEmail,
+        resolvedMastiId,
+        userId,
+      );
+      const rawRemoteAvatar = normalizeMastiAvatarUrl(
+        profile.avatarUrl || profile.profileImage || profile.avatar || '',
+      );
+      const validRemoteAvatar =
+        rawRemoteAvatar &&
+        /^https?:\/\//i.test(rawRemoteAvatar) &&
+        (!isMasterAdminRefresh || isCustomMasterAdminAvatar(rawRemoteAvatar))
+          ? rawRemoteAvatar
+          : '';
+      const hasPendingLocalUpload = Boolean(
+        editProfileRef.current ||
+          isSavingProfileRef.current ||
+          profileImageUploadUriRef.current ||
+          profileImageSyncPendingRef.current,
+      );
+      const currentLocalDp = normalizeMastiAvatarUrl(profileImageRef.current || '');
+      const shouldHydrateRemoteDp = Boolean(
+        validRemoteAvatar &&
+          !hasPendingLocalUpload &&
+          (!currentLocalDp ||
+            (validRemoteAvatar !== currentLocalDp &&
+              !currentLocalDp.startsWith('data:') &&
+              Date.now() - lastLocalDpSaveAtRef.current > 15000)),
+      );
+      if (shouldHydrateRemoteDp) {
+        setProfileImage(validRemoteAvatar);
+        try {
+          if (accountId) {
+            localStorage.setItem('@masti_saved_profile_dp', validRemoteAvatar);
+            localStorage.setItem('@masti_last_dp_uid', accountId);
+            localStorage.setItem(`@masti_profile_dp_${accountId}`, validRemoteAvatar);
+          }
+          if (isMasterAdminRefresh) {
+            saveMasterAdminPermanentProfile({ profileImage: validRemoteAvatar, hasCustomDp: true });
+          }
+        } catch {}
+        if (accountId) {
+          void saveProfileCoreRecord(accountId, {
+            profileImage: validRemoteAvatar,
+            profileImageSyncPending: false,
+          }).catch(() => {});
+        }
+        void rememberPublicProfileAvatar(validRemoteAvatar, ownVerifiedKeys).then((cache) => {
+          if (cache) setPublicProfileAvatarCache(cache);
+        });
+      }
+
       const normalizedResolvedBackendId = resolvedMastiId.toLowerCase();
       setVideos((previous) => {
         let anyChanged = false;
@@ -4286,10 +4421,36 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
               (String(video.accountId ?? '').trim().toLowerCase() === effectiveEmail ||
                 String(video.email ?? '').trim().toLowerCase() === effectiveEmail)) ||
             (!!normalizedResolvedBackendId &&
-              videoBackendUserId === normalizedResolvedBackendId);
-          if (belongsToAccount && video.isVerified !== verified) {
+              videoBackendUserId === normalizedResolvedBackendId) ||
+            (isMasterAdminRefresh && isMasterCreatorAdminRecord(video));
+          if (!belongsToAccount) return video;
+          const nextVideoDp = shouldHydrateRemoteDp
+            ? validRemoteAvatar
+            : video.profileImage;
+          if (
+            video.isVerified !== verified ||
+            (shouldHydrateRemoteDp && video.profileImage !== nextVideoDp)
+          ) {
             anyChanged = true;
-            return { ...video, isVerified: verified };
+            return {
+              ...video,
+              isVerified: verified,
+              ...(shouldHydrateRemoteDp
+                ? {
+                    profileImage: nextVideoDp,
+                    avatarUrl: nextVideoDp,
+                    ...(video.profile
+                      ? {
+                          profile: {
+                            ...video.profile,
+                            avatarUrl: nextVideoDp,
+                            profileImage: nextVideoDp,
+                          },
+                        }
+                      : {}),
+                  }
+                : {}),
+            };
           }
           return video;
         });
@@ -4297,7 +4458,12 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       });
     } catch (error) {
       console.warn('[Profile] MastiBase verification refresh failed:', error);
+    } finally {
+      ownStatusRefreshInFlightRef.current = null;
     }
+    })();
+    ownStatusRefreshInFlightRef.current = runRefresh;
+    return runRefresh;
   }, [mastiBaseUserId, userId]);
 
   useFocusEffect(
@@ -4306,12 +4472,13 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       const email = appAuth.currentUser?.email?.trim().toLowerCase();
       if (!accountId && !email && !mastiBaseUserId) return undefined;
 
-      void refreshOwnMastiBaseStatus();
+      void refreshOwnMastiBaseStatus(true);
       void refreshOwnFollowsRef.current();
+      const pollMs = isProfile || showInbox || showFollowers || showFollowing ? 2000 : 4500;
       const refreshTimer = setInterval(() => {
         void refreshOwnMastiBaseStatus();
         void refreshOwnFollowsRef.current();
-      }, 15000);
+      }, pollMs);
 
       return () => {
         clearInterval(refreshTimer);
@@ -4319,8 +4486,12 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     }, [
       appAuth.currentUser?.email,
       appAuth.currentUser?.uid,
+      isProfile,
       mastiBaseUserId,
       refreshOwnMastiBaseStatus,
+      showFollowers,
+      showFollowing,
+      showInbox,
     ]),
   );
 
@@ -4964,9 +5135,18 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         }
         return;
       }
+      if (evt.type === 'follow:updated') {
+        void refreshOwnMastiBaseStatus(true);
+        void refreshOwnFollowsRef.current();
+        void refreshSelectedPublicProfileRef.current();
+        void refreshSelectedProfileFollowsRef.current();
+        return;
+      }
       if (evt.type === 'reconnected') {
         void queryClient.invalidateQueries({ queryKey: ['getChatConversationMessages'] });
         void queryClient.invalidateQueries({ queryKey: ['listChatConversations'] });
+        void refreshOwnMastiBaseStatus(true);
+        void refreshOwnFollowsRef.current();
         return;
       }
       if (evt.type === 'chat:message') {
@@ -9758,6 +9938,9 @@ useEffect(() => {
       remoteFollowingStateRef.current.clear();
       explicitUnfollowedKeysRef.current.clear();
       authoritativeServerFollowingKeysRef.current = null;
+      hasRemoteFollowListsRef.current = false;
+      remoteMastiBaseFollowCountsRef.current = { followers: 0, following: 0 };
+      liveOwnFollowCountsRef.current = { followers: 0, following: 0 };
       setOwnFollowingRecords([]);
       // Stop all account-scoped writes while the next account is loading.
       hydratedProfileUidRef.current = null;
@@ -10080,7 +10263,12 @@ useEffect(() => {
           }
         })();
         candidateHydratedDp = isMasterAdmin
-          ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+          ? resolveMasterAdminAvatar(
+              savedPendingProfileImage,
+              savedProfileImage,
+              accountSavedDp,
+              masterAdminBackup?.profileImage,
+            )
           : (savedPendingProfileImage || savedProfileImage || accountSavedDp || '');
         if (candidateHydratedDp) {
           setProfileImage(candidateHydratedDp);
@@ -10123,6 +10311,7 @@ useEffect(() => {
           saveMasterAdminPermanentProfile({
             bio: persistedBio,
             profileImage: candidateHydratedDp || MASTER_CREATOR_ADMIN_DEFAULT_DP,
+            ...(isCustomMasterAdminAvatar(candidateHydratedDp) ? { hasCustomDp: true } : {}),
             youtube: persistedYoutube,
             instagram: persistedInstagram,
             facebook: persistedFacebook,
@@ -10312,22 +10501,28 @@ useEffect(() => {
                 candidateHydratedDp && /^https?:\/\//i.test(candidateHydratedDp)
                   ? normalizeMastiAvatarUrl(candidateHydratedDp)
                   : '';
-              const uploadPendingDpPromise =
-                !remoteDpUrl && candidateHydratedDp
-                  ? uploadProfileImageToMastiBash(
-                      candidateHydratedDp,
-                      effectiveSyncEmail,
-                      {
-                        email: effectiveSyncEmail,
-                        firebaseUid: accountId,
-                        mastiBaseUserId: persistedMastiBaseUserId || undefined,
-                        name: effectiveName,
-                        userName: effectiveHandle,
-                        username: effectiveHandle.replace(/^@+/, ''),
-                        userId: effectiveHandle,
-                      },
-                    ).catch(() => null)
-                  : Promise.resolve(null);
+              const needsPendingUpload = Boolean(
+                !remoteDpUrl &&
+                  candidateHydratedDp &&
+                  (!isMasterAdmin || isCustomMasterAdminAvatar(candidateHydratedDp)) &&
+                  !/^\/assets\//i.test(candidateHydratedDp),
+              );
+              const uploadPendingDpPromise = needsPendingUpload
+                ? uploadProfileImageDeduped(
+                    candidateHydratedDp,
+                    effectiveSyncEmail,
+                    {
+                      accountId,
+                      email: effectiveSyncEmail,
+                      firebaseUid: accountId,
+                      mastiBaseUserId: persistedMastiBaseUserId || undefined,
+                      name: effectiveName,
+                      userName: effectiveHandle,
+                      username: effectiveHandle.replace(/^@+/, ''),
+                      userId: effectiveHandle,
+                    },
+                  ).catch(() => null)
+                : Promise.resolve(null);
 
               const [uploaded, remoteProfile] = await Promise.all([
                 uploadPendingDpPromise,
@@ -10430,8 +10625,16 @@ useEffect(() => {
                   isVerified: remoteVerified,
                   ...(resolvedRemoteId ? { mastiBaseUserId: resolvedRemoteId } : {}),
                 }).catch(() => {});
-                if (isMasterAdmin || (!candidateHydratedDp && !remoteDpUrl && remoteAvatar)) {
-                  remoteDpUrl = isMasterAdmin ? MASTER_CREATOR_ADMIN_DEFAULT_DP : remoteAvatar;
+                const shouldTakeRemoteAvatar = isMasterAdmin
+                  ? Boolean(
+                      (isCustomMasterAdminAvatar(remoteAvatar) && !remoteDpUrl && !isCustomMasterAdminAvatar(candidateHydratedDp)) ||
+                        (!candidateHydratedDp && !remoteDpUrl),
+                    )
+                  : Boolean(!candidateHydratedDp && !remoteDpUrl && remoteAvatar);
+                if (shouldTakeRemoteAvatar) {
+                  remoteDpUrl = isMasterAdmin
+                    ? resolveMasterAdminAvatar(remoteAvatar, candidateHydratedDp, masterAdminBackup?.profileImage)
+                    : remoteAvatar;
                   setProfileImage(remoteDpUrl);
                   try {
                     localStorage.setItem('@masti_saved_profile_dp', remoteDpUrl);
@@ -10477,6 +10680,37 @@ useEffect(() => {
                   setFacebook(effectiveSocial.facebook);
                 }
 
+                const remoteFollowersCount = mastiBaseCount(remoteProfile.followersCount);
+                const hydratedRemoteFollowersCount = remoteProfile.hasFollowLists
+                  ? (Array.isArray(remoteProfile.followers) ? remoteProfile.followers.length : 0)
+                  : (remoteFollowersCount ?? 0);
+                if (remoteProfile.hasFollowLists) {
+                  hasRemoteFollowListsRef.current = true;
+                }
+                if (
+                  remoteFollowersCount !== undefined &&
+                  remoteFollowersCount !== 1420 &&
+                  remoteFollowersCount !== 1421
+                ) {
+                  const nextFollowers = Math.max(0, hydratedRemoteFollowersCount);
+                  remoteMastiBaseFollowCountsRef.current.followers = nextFollowers;
+                  liveOwnFollowCountsRef.current.followers = nextFollowers;
+                  setOwnFollowers(nextFollowers);
+                }
+                const remoteFollowingCount = mastiBaseCount(remoteProfile.followingCount);
+                const hydratedRemoteFollowingCount = remoteProfile.hasFollowLists
+                  ? (Array.isArray(remoteProfile.following) ? remoteProfile.following.length : 0)
+                  : (remoteFollowingCount ?? 0);
+                if (
+                  remoteFollowingCount !== undefined &&
+                  remoteFollowingCount !== 156
+                ) {
+                  const nextFollowing = Math.max(0, hydratedRemoteFollowingCount);
+                  remoteMastiBaseFollowCountsRef.current.following = nextFollowing;
+                  liveOwnFollowCountsRef.current.following = nextFollowing;
+                  setOwnFollowingCount(nextFollowing);
+                }
+
                 await reconcileMastiBaseFollowsInLocalStore(
                   db,
                   [
@@ -10494,40 +10728,6 @@ useEffect(() => {
                   remoteProfile,
                   explicitUnfollowedKeysRef.current,
                 );
-
-                const remoteFollowersCount = mastiBaseCount(remoteProfile.followersCount);
-                const hydratedRemoteFollowersCount = remoteProfile.hasFollowLists
-                  ? (Array.isArray(remoteProfile.followers) ? remoteProfile.followers.length : 0)
-                  : (remoteFollowersCount ?? 0);
-                if (
-                  remoteFollowersCount !== undefined &&
-                  remoteFollowersCount !== 1420 &&
-                  remoteFollowersCount !== 1421
-                ) {
-                  remoteMastiBaseFollowCountsRef.current.followers = Math.max(0, hydratedRemoteFollowersCount);
-                  const mergedFollowers = Math.max(
-                    liveOwnFollowCountsRef.current.followers,
-                    remoteMastiBaseFollowCountsRef.current.followers,
-                  );
-                  liveOwnFollowCountsRef.current.followers = mergedFollowers;
-                  setOwnFollowers(mergedFollowers);
-                }
-                const remoteFollowingCount = mastiBaseCount(remoteProfile.followingCount);
-                const hydratedRemoteFollowingCount = remoteProfile.hasFollowLists
-                  ? (Array.isArray(remoteProfile.following) ? remoteProfile.following.length : 0)
-                  : (remoteFollowingCount ?? 0);
-                if (
-                  remoteFollowingCount !== undefined &&
-                  remoteFollowingCount !== 156
-                ) {
-                  remoteMastiBaseFollowCountsRef.current.following = Math.max(0, hydratedRemoteFollowingCount);
-                  const mergedFollowing = Math.max(
-                    liveOwnFollowCountsRef.current.following,
-                    remoteMastiBaseFollowCountsRef.current.following,
-                  );
-                  liveOwnFollowCountsRef.current.following = mergedFollowing;
-                  setOwnFollowingCount(mergedFollowing);
-                }
                 if (Array.isArray(remoteProfile.likedMediaIds) && remoteProfile.likedMediaIds.length > 0) {
                   setLikedVideos((prev) => {
                     const next = { ...prev };
@@ -10548,10 +10748,18 @@ useEffect(() => {
                 effectiveName = MASTER_CREATOR_ADMIN_DISPLAY_NAME;
                 effectiveHandle = MASTER_CREATOR_ADMIN_HANDLE;
                 effectiveHasRealHandle = true;
-                remoteDpUrl = MASTER_CREATOR_ADMIN_DEFAULT_DP;
+                const preservedAdminDp = resolveMasterAdminAvatar(
+                  remoteDpUrl,
+                  candidateHydratedDp,
+                  masterAdminBackup?.profileImage,
+                );
+                if (isCustomMasterAdminAvatar(preservedAdminDp) && /^https?:\/\//i.test(preservedAdminDp)) {
+                  remoteDpUrl = preservedAdminDp;
+                }
                 saveMasterAdminPermanentProfile({
                   bio: effectiveBio || masterAdminBackup?.bio || MASTER_CREATOR_ADMIN_BIO,
-                  profileImage: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+                  profileImage: preservedAdminDp,
+                  ...(isCustomMasterAdminAvatar(preservedAdminDp) ? { hasCustomDp: true } : {}),
                   youtube: effectiveSocial.youtube,
                   instagram: effectiveSocial.instagram,
                   facebook: effectiveSocial.facebook,
@@ -10564,7 +10772,7 @@ useEffect(() => {
                   mastiBaseUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
                   isVerified: true,
                   bio: effectiveBio || MASTER_CREATOR_ADMIN_BIO,
-                  profileImage: remoteDpUrl,
+                  profileImage: preservedAdminDp,
                   youtube: effectiveSocial.youtube,
                   instagram: effectiveSocial.instagram,
                   facebook: effectiveSocial.facebook,
@@ -10582,7 +10790,7 @@ useEffect(() => {
                       userName: effectiveHandle,
                       username: effectiveHandle.replace(/^@+/, ''),
                       userId: effectiveHandle,
-                      avatarUrl: remoteDpUrl || undefined,
+                      avatarUrl: (remoteDpUrl && /^https?:\/\//i.test(remoteDpUrl)) ? remoteDpUrl : undefined,
                       bio: effectiveBio,
                       socialLinks: effectiveSocial,
                     })
@@ -10798,10 +11006,9 @@ useEffect(() => {
         return tKeys.some((k) => ownerIdentities.has(k));
       });
       const { records, duplicateDocIds } = dedupeFollowDocs(matchingDocs, 'follower', ownerIdentities);
-      const effectiveFollowersCount = Math.max(
-        records.length,
-        remoteMastiBaseFollowCountsRef.current.followers,
-      );
+      const effectiveFollowersCount = hasRemoteFollowListsRef.current
+        ? records.length
+        : Math.max(records.length, remoteMastiBaseFollowCountsRef.current.followers);
       liveOwnFollowCountsRef.current.followers = records.length;
       setOwnFollowers((prev) => (prev === effectiveFollowersCount ? prev : effectiveFollowersCount));
       const nextSig = followRecordsSignature(records);
@@ -10885,10 +11092,10 @@ useEffect(() => {
         }
       });
       const nextFollowing = Array.from(merged.values());
-      const effectiveFollowingCount = Math.max(
-        nextFollowing.length,
-        remoteMastiBaseFollowCountsRef.current.following,
-      );
+      const inLocalFollowGrace = Date.now() - lastLocalFollowActionAtRef.current < 4500;
+      const effectiveFollowingCount = (hasRemoteFollowListsRef.current || inLocalFollowGrace)
+        ? nextFollowing.length
+        : Math.max(nextFollowing.length, remoteMastiBaseFollowCountsRef.current.following);
       liveOwnFollowCountsRef.current.following = nextFollowing.length;
       setFollowingUserAliases((prev) => (sameStringArray(prev, safeAliases) ? prev : safeAliases));
       setFollowingUsers((prev) => (sameStringArray(prev, nextFollowing) ? prev : nextFollowing));
@@ -10967,7 +11174,7 @@ useEffect(() => {
           remoteProfile.profile?.profileImage,
       );
       const remoteAvatar = isMasterAdminProfile
-        ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+        ? resolveMasterAdminAvatar(rawRemoteAvatar, adminPerm?.profileImage)
         : rawRemoteAvatar;
       const remoteName = isMasterAdminProfile
         ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
@@ -11041,7 +11248,14 @@ useEffect(() => {
         const currentProfile = current.profile ?? {};
 
         const avatar = isMasterAdminProfile
-          ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+          ? resolveMasterAdminAvatar(
+              remoteAvatar,
+              currentProfile.avatarUrl,
+              currentProfile.profileImage,
+              current.profileImage,
+              current.avatarUrl,
+              adminPerm?.profileImage,
+            )
           : (remoteAvatar || normalizeMastiAvatarUrl(
               currentProfile.avatarUrl ??
                 currentProfile.profileImage ??
@@ -11162,6 +11376,31 @@ useEffect(() => {
           },
         };
       });
+      if (Date.now() - lastLocalFollowActionAtRef.current >= 1500) {
+        const syncedUserId = String(
+          remoteProfile.userId ||
+            remoteProfile.username ||
+            selectedUserRef.current?.user ||
+            selectedUserRef.current?.userId ||
+            '',
+        ).trim();
+        const syncedFollowers = remoteProfile.hasFollowLists
+          ? (Array.isArray(remoteProfile.followers) ? remoteProfile.followers.length : 0)
+          : Number(remoteProfile.followersCount ?? 0) || 0;
+        const syncedFollowing = remoteProfile.hasFollowLists
+          ? (Array.isArray(remoteProfile.following) ? remoteProfile.following.length : 0)
+          : Number(remoteProfile.followingCount ?? 0) || 0;
+        if (syncedUserId) {
+          setSelectedProfileCounts((prev) =>
+            prev &&
+            prev.userId === syncedUserId &&
+            prev.followers === syncedFollowers &&
+            prev.following === syncedFollowing
+              ? prev
+              : { userId: syncedUserId, followers: syncedFollowers, following: syncedFollowing },
+          );
+        }
+      }
       return;
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -11178,8 +11417,15 @@ useEffect(() => {
     }
     let cancelled = false;
     void refreshSelectedPublicProfile(() => cancelled);
+    const liveProfileTimer = setInterval(() => {
+      if (!cancelled) {
+        void refreshSelectedPublicProfile(() => cancelled);
+        void refreshSelectedProfileFollowsRef.current();
+      }
+    }, 2500);
     return () => {
       cancelled = true;
+      clearInterval(liveProfileTimer);
     };
   }, [isProfile, selectedProfileLookupKey, refreshSelectedPublicProfile]);
 
@@ -11303,11 +11549,12 @@ useEffect(() => {
       const remoteHasLists = Boolean(
         selectedUserRef.current?.profile?.hasFollowLists ?? selectedUserRef.current?.hasFollowLists,
       );
+      const inLocalFollowGrace = Date.now() - lastLocalFollowActionAtRef.current < 4500;
       followers = remoteHasLists
-        ? dedupedFollowers.records.length
+        ? liveRemoteFollowers
         : Math.max(dedupedFollowers.records.length, liveRemoteFollowers);
       following = remoteHasLists
-        ? dedupedFollowing.records.length
+        ? liveRemoteFollowing
         : Math.max(dedupedFollowing.records.length, liveRemoteFollowing);
       const nextFollowerSig = followRecordsSignature(dedupedFollowers.records);
       const nextFollowingSig = followRecordsSignature(dedupedFollowing.records);
@@ -11317,7 +11564,9 @@ useEffect(() => {
       setSelectedProfileFollowingList((prev) =>
         followRecordsSignature(prev) === nextFollowingSig ? prev : dedupedFollowing.records,
       );
-      publishCounts();
+      if (!inLocalFollowGrace) {
+        publishCounts();
+      }
       const allDups = [...dedupedFollowers.duplicateDocIds, ...dedupedFollowing.duplicateDocIds];
       if (allDups.length > 0) {
         allDups.forEach((dupId) => {
@@ -11679,6 +11928,10 @@ useEffect(() => {
     void refreshMastiBaseNotifications();
     const unsubscribeStream = subscribeToNotificationStream(notificationOwnerIds, async (incomingNotif) => {
       if (disposed || !incomingNotif || isNotificationDismissed(incomingNotif)) return;
+      if (String(incomingNotif.type || '').toLowerCase() === 'follow') {
+        void refreshOwnMastiBaseStatus(true);
+        void refreshOwnFollowsRef.current();
+      }
       const immediateIncoming = mergeInboxNotifications([incomingNotif], syncedNotifsRef.current);
       syncedNotifsRef.current = immediateIncoming;
       setSyncedNotifs(immediateIncoming);
@@ -11693,13 +11946,15 @@ useEffect(() => {
     });
     const onLocalNotif = () => {
       void refreshMastiBaseNotifications();
+      void refreshOwnMastiBaseStatus(true);
+      void refreshOwnFollowsRef.current();
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('masti-new-notification', onLocalNotif);
     }
     const refreshTimer = setInterval(
       refreshMastiBaseNotifications,
-      showInbox ? 5000 : 15000,
+      showInbox ? 3000 : 10000,
     );
     return () => {
       disposed = true;
@@ -11710,7 +11965,7 @@ useEffect(() => {
       }
       clearInterval(refreshTimer);
     };
-  }, [userId, mastiBaseUserId, ownedCreatorAliasesKey, showInbox, appAuth.currentUser?.uid, appAuth.currentUser?.email, notificationsLoadedForUid]);
+  }, [userId, mastiBaseUserId, ownedCreatorAliasesKey, showInbox, appAuth.currentUser?.uid, appAuth.currentUser?.email, notificationsLoadedForUid, refreshOwnMastiBaseStatus]);
 
   const markVisibleNotificationsRead = async () => {
     const accountUid = appAuth.currentUser?.uid;
@@ -12032,7 +12287,12 @@ useEffect(() => {
         ...(Array.isArray(activity?.senderAliases) ? activity.senderAliases : []),
       )
     ) {
-      return MASTER_CREATOR_ADMIN_DEFAULT_DP;
+      return resolveMasterAdminAvatar(
+        activity?.profilePic,
+        activity?.fromProfilePic,
+        activity?.avatar,
+        activity?.userAvatar,
+      );
     }
     const rawPic = activity?.profilePic || activity?.fromProfilePic || activity?.avatar || activity?.userAvatar;
     if (
@@ -12111,9 +12371,8 @@ useEffect(() => {
     if (!isLoggedIn || !uid || uid !== accountId || editProfile || isSavingProfile) return;
     const currentEmail = appAuth.currentUser?.email?.trim().toLowerCase() || '';
     const isMasterAdmin = isMasterCreatorAdminIdentity(uid, currentEmail, mastiBaseUserId, userId);
-    const savedDp = isMasterAdmin
-      ? MASTER_CREATOR_ADMIN_DEFAULT_DP
-      : (profileImage && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(profileImage))
+    const localCandidateDp =
+      (profileImage && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(profileImage))
         ? profileImage
         : (() => {
             try {
@@ -12129,6 +12388,9 @@ useEffect(() => {
               return '';
             }
           })();
+    const savedDp = isMasterAdmin
+      ? resolveMasterAdminAvatar(localCandidateDp, readMasterAdminPermanentProfile().profileImage)
+      : localCandidateDp;
     if (savedDp) {
       try {
         localStorage.setItem('@masti_saved_profile_dp', savedDp);
@@ -12157,6 +12419,7 @@ useEffect(() => {
       saveMasterAdminPermanentProfile({
         bio: effectiveBio,
         profileImage: savedDp || MASTER_CREATOR_ADMIN_DEFAULT_DP,
+        ...(isCustomMasterAdminAvatar(savedDp) ? { hasCustomDp: true } : {}),
         youtube,
         instagram,
         facebook,
@@ -13806,6 +14069,8 @@ useEffect(() => {
         rawUri,
         accountId,
       );
+      latestPickedAvatarUriRef.current = uri;
+      lastLocalDpSaveAtRef.current = Date.now();
       try {
         localStorage.setItem('@masti_saved_profile_dp', uri);
         localStorage.setItem('@masti_last_dp_uid', accountId);
@@ -13828,6 +14093,7 @@ useEffect(() => {
         await saveProfileCoreRecord(accountId, {
           email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : effectiveEmail,
           profileImage: uri,
+          profileImageSyncPending: true,
         });
       } catch {}
 
@@ -13849,11 +14115,13 @@ useEffect(() => {
       };
       void (async () => {
         try {
-          const uploaded = await uploadProfileImageToMastiBash(
+          const uploaded = await uploadProfileImageDeduped(
             uri,
             isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : effectiveEmail,
             uploadIdentity,
           );
+          if (appAuth.currentUser?.uid && appAuth.currentUser.uid !== accountId) return;
+          if (latestPickedAvatarUriRef.current && latestPickedAvatarUriRef.current !== uri) return;
           const cloudUrl = uploaded?.secure_url || uploaded?.url || uploaded?.avatarUrl;
           if (
             uploaded?.uploadedToCloud !== false &&
@@ -13861,6 +14129,7 @@ useEffect(() => {
             /^https?:\/\//i.test(cloudUrl) &&
             !/dicebear|bottts|robohash/i.test(cloudUrl)
           ) {
+            lastLocalDpSaveAtRef.current = Date.now();
             try {
               localStorage.setItem('@masti_saved_profile_dp', cloudUrl);
               localStorage.setItem('@masti_last_dp_uid', accountId);
@@ -13877,20 +14146,43 @@ useEffect(() => {
               profileImage: cloudUrl,
               profileImageSyncPending: false,
             });
+            // If user already tapped "Save Profile", let saveProfileToMastiBase perform the
+            // authoritative MastiBase profile sync with the latest form fields.
+            if (isSavingProfileRef.current) return;
+
+            const latestFields = latestProfileFieldsRef.current;
+            const latestHandle = isMasterAdmin
+              ? MASTER_CREATOR_ADMIN_HANDLE
+              : isPlaceholderProfileHandle(latestFields.userId)
+                ? '@newuser'
+                : formatProfileHandle(latestFields.userId);
+            const latestMastiId = isMasterAdmin
+              ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+              : latestFields.mastiBaseUserId || undefined;
+            const nextPublicCache = await rememberPublicProfileAvatar(cloudUrl, [
+              accountId,
+              effectiveEmail,
+              latestHandle,
+              latestMastiId,
+              ...(isMasterAdmin ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
+            ]);
+            if (nextPublicCache) {
+              setPublicProfileAvatarCache(nextPublicCache);
+            }
             const syncedAvatar = await syncMastiBaseUser({
               email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : effectiveEmail,
               firebaseUid: accountId,
-              mastiBaseUserId: (isMasterAdmin ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : mastiBaseUserId) || undefined,
-              name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : cleanDisplayName(name),
-              userName: safeHandle,
-              username: safeHandle.replace(/^@+/, ''),
-              userId: safeHandle,
+              mastiBaseUserId: latestMastiId,
+              name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : cleanDisplayName(latestFields.name),
+              userName: latestHandle,
+              username: latestHandle.replace(/^@+/, ''),
+              userId: latestHandle,
               avatarUrl: cloudUrl,
-              bio: bio.trim(),
+              bio: String(latestFields.bio || '').trim(),
               socialLinks: {
-                instagram: instagram.trim(),
-                youtube: youtube.trim(),
-                facebook: facebook.trim(),
+                instagram: String(latestFields.instagram || '').trim(),
+                youtube: String(latestFields.youtube || '').trim(),
+                facebook: String(latestFields.facebook || '').trim(),
                 website: '',
                 whatsapp: '',
               },
@@ -13904,11 +14196,18 @@ useEffect(() => {
             setVideos((previous) => previous.map((video) => (
               video.accountId === appAuth.currentUser?.uid ||
               video.accountId === effectiveEmail ||
-              (mastiBaseUserId && String(video.backendUserId) === String(mastiBaseUserId)) ||
-              normalizedIdentity(video.userId) === normalizedIdentity(safeHandle) ||
-              normalizedIdentity(video.user) === normalizedIdentity(safeHandle) ||
+              (latestMastiId && String(video.backendUserId) === String(latestMastiId)) ||
+              normalizedIdentity(video.userId) === normalizedIdentity(latestHandle) ||
+              normalizedIdentity(video.user) === normalizedIdentity(latestHandle) ||
               (isMasterAdmin && isMasterCreatorAdminRecord(video))
-                ? { ...video, profileImage: cloudUrl, avatarUrl: cloudUrl }
+                ? {
+                    ...video,
+                    profileImage: cloudUrl,
+                    avatarUrl: cloudUrl,
+                    ...(video.profile
+                      ? { profile: { ...video.profile, avatarUrl: cloudUrl, profileImage: cloudUrl } }
+                      : {}),
+                  }
                 : video
             )));
           }
@@ -14373,10 +14672,12 @@ useEffect(() => {
       };
       const pendingLocalAvatar =
         profileImageUploadUri ||
-        (profileImage && !/^https?:\/\//i.test(profileImage) ? profileImage : '');
+        (profileImage && !/^https?:\/\//i.test(profileImage) && !/^\/assets\//i.test(profileImage)
+          ? profileImage
+          : '');
       if (pendingLocalAvatar) {
         try {
-          const uploaded = await uploadProfileImageToMastiBash(
+          const uploaded = await uploadProfileImageDeduped(
             pendingLocalAvatar,
             email,
             uploadIdentity,
@@ -14384,6 +14685,7 @@ useEffect(() => {
           const uploadedCloudUrl = uploaded?.secure_url || uploaded?.url || uploaded?.avatarUrl || '';
           if (uploaded?.uploadedToCloud !== false && uploadedCloudUrl && /^https?:\/\//i.test(uploadedCloudUrl)) {
             avatarUrl = uploadedCloudUrl;
+            lastLocalDpSaveAtRef.current = Date.now();
             setProfileImage(avatarUrl);
             setProfileImageUploadUri(null);
             profileImageBeforeUploadRef.current = avatarUrl;
@@ -14392,7 +14694,7 @@ useEffect(() => {
               localStorage.setItem('@masti_last_dp_uid', accountId);
               localStorage.setItem(`@masti_profile_dp_${accountId}`, avatarUrl);
               if (isMasterAdmin) {
-                saveMasterAdminPermanentProfile({ profileImage: avatarUrl });
+                saveMasterAdminPermanentProfile({ profileImage: avatarUrl, hasCustomDp: true });
               }
             } catch {}
           } else {
@@ -14520,13 +14822,12 @@ useEffect(() => {
       const isRobot = (u: any) => !u || typeof u !== 'string' || /dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(u);
       let appAvatar = '';
       if (isMasterAdmin) {
-        if (permAdminAfterSave?.hasCustomDp && candidateUserPhoto && !isRobot(candidateUserPhoto)) {
-          appAvatar = candidateUserPhoto;
-        } else if (permAdminAfterSave?.hasCustomDp && returnedAvatarUrl && !isRobot(returnedAvatarUrl)) {
-          appAvatar = returnedAvatarUrl;
-        } else {
-          appAvatar = MASTER_CREATOR_ADMIN_DEFAULT_DP;
-        }
+        appAvatar = resolveMasterAdminAvatar(
+          candidateUserPhoto,
+          returnedAvatarUrl,
+          permAdminAfterSave?.profileImage,
+          localSnapshot.profileImage,
+        );
       } else if (candidateUserPhoto && !isRobot(candidateUserPhoto)) {
         appAvatar = candidateUserPhoto;
       } else if (returnedAvatarUrl && !isRobot(returnedAvatarUrl)) {
@@ -14535,6 +14836,7 @@ useEffect(() => {
         appAvatar = localSnapshot.profileImage;
       }
       if (appAvatar && !isRobot(appAvatar)) {
+        lastLocalDpSaveAtRef.current = Date.now();
         try {
           localStorage.setItem('@masti_saved_profile_dp', appAvatar);
           localStorage.setItem('@masti_last_dp_uid', accountId);
@@ -14602,6 +14904,7 @@ useEffect(() => {
         saveMasterAdminPermanentProfile({
           bio: syncedBio,
           profileImage: appAvatar || MASTER_CREATOR_ADMIN_DEFAULT_DP,
+          hasCustomDp: isCustomMasterAdminAvatar(appAvatar),
           youtube: syncedYoutube,
           instagram: syncedInstagram,
           facebook: syncedFacebook,
@@ -14703,7 +15006,8 @@ useEffect(() => {
         oldHandleNormalizedSet.has(normalizedIdentity(video.userId)) ||
         oldHandleNormalizedSet.has(normalizedIdentity(video.user)) ||
         normalizedIdentity(video.userId) === normalizedIdentity(syncedHandle) ||
-        normalizedIdentity(video.user) === normalizedIdentity(syncedHandle)
+        normalizedIdentity(video.user) === normalizedIdentity(syncedHandle) ||
+        (isMasterAdmin && isMasterCreatorAdminRecord(video))
           ? {
               ...video,
               name: syncedName,
@@ -14711,6 +15015,10 @@ useEffect(() => {
               userId: syncedHandle,
               backendUserId: synced.mastiBaseUserId || synced.id || video.backendUserId || mastiBaseUserId,
               profileImage: appAvatar,
+              avatarUrl: appAvatar,
+              ...(video.profile
+                ? { profile: { ...video.profile, avatarUrl: appAvatar, profileImage: appAvatar } }
+                : {}),
               bio: syncedBio,
               instagram: syncedInstagram,
               youtube: syncedYoutube,
@@ -14741,6 +15049,7 @@ useEffect(() => {
       !isLoggedIn ||
       !accountId ||
       hydratedProfileUidRef.current !== accountId ||
+      editProfile ||
       !profileImageSyncPending ||
       isSavingProfile
     ) {
@@ -14755,6 +15064,7 @@ useEffect(() => {
     profilePhotoSyncRetryRef.current = retryKey;
     void saveProfileToMastiBase();
   }, [
+    editProfile,
     isLoggedIn,
     isSavingProfile,
     profileImage,
@@ -16468,6 +16778,8 @@ useEffect(() => {
       getVideoOwnerIdentities(video).some((id) => targetKeys.includes(id));
 
     // Optimistic UI update for video follower counts & profile counts
+    lastLocalFollowActionAtRef.current = Date.now();
+    markRecentLocalFollow(canonicalFollower, canonicalFollowee);
     const delta = desiredFollowing ? 1 : -1;
     setVideos(prev => prev.map(v => {
       if (targetMatches(v)) {
@@ -16479,6 +16791,16 @@ useEffect(() => {
       }
       return v;
     }));
+    setSelectedUser((previous: any) => {
+      if (!previous || !targetMatches(previous)) return previous;
+      const nextFollowers = Math.max(0, Number(previous.followers ?? previous.followersCount ?? 0) + delta);
+      return {
+        ...previous,
+        followers: nextFollowers,
+        followersCount: nextFollowers,
+        isFollowing: desiredFollowing,
+      };
+    });
     setSelectedProfileCounts((previous) => {
       if (!previous || !targetKeys.includes(normalizedIdentity(previous.userId))) return previous;
       return {
@@ -16517,6 +16839,22 @@ useEffect(() => {
           isFollowing: desiredFollowing,
         }).catch(() => {});
       }
+      const serverFollowersCount = mastiBaseCount(response.followersCount);
+      if (serverFollowersCount !== undefined) {
+        setVideos(prev => prev.map(v => (targetMatches(v) ? { ...v, followers: serverFollowersCount } : v)));
+        setSelectedUser((previous: any) => {
+          if (!previous || !targetMatches(previous)) return previous;
+          return {
+            ...previous,
+            followers: serverFollowersCount,
+            followersCount: serverFollowersCount,
+          };
+        });
+        setSelectedProfileCounts((previous) => {
+          if (!previous || !targetKeys.includes(normalizedIdentity(previous.userId))) return previous;
+          return { ...previous, followers: serverFollowersCount };
+        });
+      }
     } catch (err) {
       // Rollback optimistic update on failure
       setVideos(prev => prev.map(v => {
@@ -16529,6 +16867,16 @@ useEffect(() => {
         }
         return v;
       }));
+      setSelectedUser((previous: any) => {
+        if (!previous || !targetMatches(previous)) return previous;
+        const rolledBack = Math.max(0, Number(previous.followers ?? previous.followersCount ?? 0) - delta);
+        return {
+          ...previous,
+          followers: rolledBack,
+          followersCount: rolledBack,
+          isFollowing,
+        };
+      });
       setSelectedProfileCounts((previous) => {
         if (!previous || !targetKeys.includes(normalizedIdentity(previous.userId))) return previous;
         return {
@@ -16609,6 +16957,31 @@ useEffect(() => {
       })();
     }
 
+    const followRecordPayload = {
+      followerId: userId,
+      followeeId: remoteHandle,
+      followeeName: target?.name || remoteHandle,
+      followeePic: target?.profileImage || target?.avatarUrl || '',
+      followeeVerified: Boolean(target?.isVerified || isCreatorVerified(target)),
+      followerName: name || userId,
+      followerPic: profileImage || '',
+      followerVerified: Boolean(isVerified),
+      followerUserId: userId,
+      followerEmail: currentUser.email?.trim().toLowerCase() || undefined,
+      followerUid: currentUser.uid,
+      followerAliases: myKeys,
+      followeeBackendId: targetNotificationId,
+      followeeEmail: target?.email || target?.userEmail || undefined,
+      followeeAliases: resolvedTargetAliases,
+    };
+
+    void syncServerFollow({
+      isFollowing: desiredFollowing,
+      followerAliases: myKeys,
+      followeeAliases: resolvedTargetAliases,
+      record: followRecordPayload,
+    });
+
     try {
       const allFollowsSnap = await getDocs(collection(db, 'follows'));
       const matchingDocs = allFollowsSnap.docs.filter((d: any) => {
@@ -16629,24 +17002,6 @@ useEffect(() => {
         return fKeys.some((k) => myKeys.includes(k)) && tKeys.some((k) => targetKeys.includes(k));
       });
 
-      const followRecordPayload = {
-        followerId: userId,
-        followeeId: remoteHandle,
-        followeeName: target?.name || remoteHandle,
-        followeePic: target?.profileImage || target?.avatarUrl || '',
-        followeeVerified: Boolean(target?.isVerified || isCreatorVerified(target)),
-        followerName: name || userId,
-        followerPic: profileImage || '',
-        followerVerified: Boolean(isVerified),
-        followerUserId: userId,
-        followerEmail: currentUser.email?.trim().toLowerCase() || undefined,
-        followerUid: currentUser.uid,
-        followerAliases: myKeys,
-        followeeBackendId: targetNotificationId,
-        followeeEmail: target?.email || target?.userEmail || undefined,
-        followeeAliases: resolvedTargetAliases,
-      };
-
       if (desiredFollowing) {
         await Promise.all(
           matchingDocs
@@ -16663,16 +17018,10 @@ useEffect(() => {
         );
         await deleteDoc(followRef);
       }
-
-      await syncServerFollow({
-        isFollowing: desiredFollowing,
-        followerAliases: myKeys,
-        followeeAliases: targetKeys,
-        record: followRecordPayload,
-      });
     } catch (err) {
       console.warn('[Follow] Local activity mirror could not be updated:', err);
     }
+    void refreshSelectedPublicProfileRef.current();
   };
 
 
@@ -23885,11 +24234,10 @@ const FiltersModal = () => {
                       backgroundColor: '#333',
                     }}>
                       {(() => {
-                        // Current user ke apne video mein fresh profileImage state use karo
-                        const isOwnVideo = fsVideo.user === userId || fsVideo.userId === userId;
+                        const isOwnVideo = isVideoOwnedByCurrentUser(fsVideo);
                         const avatarUri = isOwnVideo
-                          ? (profileImage || fsVideo.profileImage || '')
-                          : (fsVideo.profileImage || '');
+                          ? (profileImage || fsVideo.profileImage || fsVideo.avatarUrl || fsVideo.profile?.avatarUrl || '')
+                          : (fsVideo.profileImage || fsVideo.avatarUrl || fsVideo.profile?.avatarUrl || '');
                         return avatarUri ? (
                           <Image
                             source={{ uri: avatarUri }}
@@ -24832,7 +25180,11 @@ setShowCamera(true);
         user: MASTER_CREATOR_ADMIN_HANDLE,
         userId: MASTER_CREATOR_ADMIN_HANDLE,
         name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-        profileImage: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+        profileImage: resolveMasterAdminAvatar(
+          entry.profileImage,
+          entry.avatarUrl,
+          entry.profile?.avatarUrl,
+        ),
         isVerified: true,
         backendUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
         email: MASTER_CREATOR_ADMIN_EMAIL,
@@ -26635,10 +26987,10 @@ setShowCamera(true);
         <View style={[styles.rightActions, { bottom: overlayBottomOffset }]}>
           <TouchableOpacity style={styles.profileCircle} onPress={() => openUserProfile(item)}>
             {(() => {
-              const isOwnVideo = item.user === userId || item.userId === userId;
+              const isOwnVideo = isVideoOwnedByCurrentUser(item);
               const avatarUri = isOwnVideo
-                ? (profileImage || item.profileImage || '')
-                : (item.profileImage || '');
+                ? (profileImage || item.profileImage || item.avatarUrl || item.profile?.avatarUrl || '')
+                : (item.profileImage || item.avatarUrl || item.profile?.avatarUrl || '');
               return avatarUri ? (
                 <Image
                   source={{ uri: avatarUri }}
@@ -29548,7 +29900,7 @@ setShowCamera(true);
                       ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
                       : (conversation.peerName || conversation.peerId);
                     const resolvedPeerAvatar = isAdminConv
-                      ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+                      ? resolveMasterAdminAvatar(conversation.peerAvatar)
                       : (conversation.peerAvatar || '');
                     const chatPeer: ChatListItem = {
                       id: conversation.peerId,
@@ -29845,7 +30197,7 @@ setShowCamera(true);
                         userId: MASTER_CREATOR_ADMIN_HANDLE,
                         user: MASTER_CREATOR_ADMIN_HANDLE,
                         name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-                        profilePic: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+                        profilePic: resolveMasterAdminAvatar(activity.profilePic),
                         mastiBaseUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
                         email: MASTER_CREATOR_ADMIN_EMAIL,
                       }
@@ -29856,7 +30208,7 @@ setShowCamera(true);
                         id: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
                         userId: MASTER_CREATOR_ADMIN_USERNAME,
                         name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-                        avatar: MASTER_CREATOR_ADMIN_DEFAULT_DP,
+                        avatar: resolveMasterAdminAvatar(activity.profilePic),
                         email: MASTER_CREATOR_ADMIN_EMAIL,
                         mastiBaseUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
                         conversationId: chatConversationId(currentMessagingId, MASTER_CREATOR_ADMIN_MASTIBASE_ID),
@@ -30145,24 +30497,31 @@ setShowCamera(true);
     const displayHandle = isOwnMasterAdmin
       ? MASTER_CREATOR_ADMIN_HANDLE
       : profileHandleForDisplay(userId);
-    const goldenProfileImage = isOwnMasterAdmin
-      ? (ownAdminPerm?.hasCustomDp ? (ownAdminPerm.profileImage || MASTER_CREATOR_ADMIN_DEFAULT_DP) : MASTER_CREATOR_ADMIN_DEFAULT_DP)
-      : (profileImage && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(profileImage))
+    const cleanStateProfileDp =
+      profileImage && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(profileImage)
         ? profileImage
-        : (() => {
-            try {
-              const perAcc = currentUid ? localStorage.getItem(`@masti_profile_dp_${currentUid}`) : null;
-              if (perAcc && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(perAcc)) return perAcc;
-              const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
-              if (!currentUid || !lastDpUid || lastDpUid === currentUid) {
-                const s = localStorage.getItem('@masti_saved_profile_dp');
-                if (s && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(s)) return s;
-              }
-              return '';
-            } catch {
-              return '';
-            }
-          })();
+        : '';
+    const localStoredProfileDp = (() => {
+      try {
+        const perAcc = currentUid ? localStorage.getItem(`@masti_profile_dp_${currentUid}`) : null;
+        if (perAcc && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(perAcc)) return perAcc;
+        const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+        if (!currentUid || !lastDpUid || lastDpUid === currentUid) {
+          const s = localStorage.getItem('@masti_saved_profile_dp');
+          if (s && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(s)) return s;
+        }
+        return '';
+      } catch {
+        return '';
+      }
+    })();
+    const goldenProfileImage = isOwnMasterAdmin
+      ? resolveMasterAdminAvatar(
+          cleanStateProfileDp,
+          localStoredProfileDp,
+          ownAdminPerm?.profileImage,
+        )
+      : (cleanStateProfileDp || localStoredProfileDp);
     const ownProfileData = {
       user: displayHandle,
       name: displayName,
@@ -30199,7 +30558,17 @@ setShowCamera(true);
     const selectedProfileAvatar = isOwnProfile
       ? goldenProfileImage
       : isSelectedMasterAdmin
-        ? MASTER_CREATOR_ADMIN_DEFAULT_DP
+        ? resolveMasterAdminAvatar(
+            currentProfileUser?.profileImage,
+            currentProfileUser?.avatarUrl,
+            currentProfileUser?.profile?.profileImage,
+            currentProfileUser?.profile?.avatarUrl,
+            selectedVideoProfile?.profileImage,
+            selectedVideoProfile?.avatarUrl,
+            selectedVideoProfile?.profile?.avatarUrl,
+            cachedSelectedProfileAvatar,
+            selectedAdminPerm?.profileImage,
+          )
         : ([
             currentProfileUser?.profileImage,
             currentProfileUser?.avatarUrl,

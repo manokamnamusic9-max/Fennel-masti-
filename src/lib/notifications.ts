@@ -27,7 +27,6 @@
 
 import { db, collection, doc, setDoc, getDocs, updateDoc, deleteDoc } from './localStore';
 import {
-  MASTER_CREATOR_ADMIN_DEFAULT_DP,
   MASTER_CREATOR_ADMIN_DISPLAY_NAME,
   MASTER_CREATOR_ADMIN_EMAIL,
   MASTER_CREATOR_ADMIN_FIREBASE_UID,
@@ -43,6 +42,7 @@ import {
   isMasterCreatorAdminIdentity,
   markLocalDismissedNotificationIds,
   markLocalDismissedNotificationSignatures,
+  resolveMasterAdminAvatar,
   markLocalReadNotificationIds,
   preserveMastiBaseNotificationsLocally,
   resolveMastiBaseOwnerAliases,
@@ -790,16 +790,24 @@ export const fetchUserNotifications = async (
       ...existing,
       ...rawItem,
       ...(isSenderAdmin
-        ? {
-            senderName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-            fromUserName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-            actorName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-            fromUserId: MASTER_CREATOR_ADMIN_HANDLE,
-            senderAvatar: MASTER_CREATOR_ADMIN_DEFAULT_DP,
-            fromProfilePic: MASTER_CREATOR_ADMIN_DEFAULT_DP,
-            avatar: MASTER_CREATOR_ADMIN_DEFAULT_DP,
-            profilePic: MASTER_CREATOR_ADMIN_DEFAULT_DP,
-          }
+        ? (() => {
+            const adminPic = resolveMasterAdminAvatar(
+              rawItem.senderAvatar,
+              rawItem.fromProfilePic,
+              rawItem.avatar,
+              rawItem.profilePic,
+            );
+            return {
+              senderName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+              fromUserName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+              actorName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
+              fromUserId: MASTER_CREATOR_ADMIN_HANDLE,
+              senderAvatar: adminPic,
+              fromProfilePic: adminPic,
+              avatar: adminPic,
+              profilePic: adminPic,
+            };
+          })()
         : {}),
       type: normalizedType,
       notificationId: notifId,
@@ -1205,7 +1213,7 @@ export const deliverVerificationAwardNotice = async (params: {
   const adminHandle = MASTER_CREATOR_ADMIN_HANDLE.replace(/^@+/, '');
   const adminEmail = MASTER_CREATOR_ADMIN_EMAIL;
   const adminDisplayName = MASTER_CREATOR_ADMIN_DISPLAY_NAME;
-  const adminAvatar = MASTER_CREATOR_ADMIN_DEFAULT_DP;
+  const adminAvatar = resolveMasterAdminAvatar();
 
   const title = 'Account Verified (Blue Tick)';
   const messageText =

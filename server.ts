@@ -2399,6 +2399,14 @@ app.post('/api/follows/sync', (req: Request, res: Response) => {
   }
 
   saveFollowsStore(followsStore);
+  try {
+    broadcastWsToAliases([...fKeys, ...tKeys], {
+      type: 'follow:updated',
+      isFollowing: Boolean(isFollowing),
+      followerAliases: fKeys,
+      followeeAliases: tKeys,
+    });
+  } catch {}
   return res.json({ success: true, count: followsStore.length });
 });
 
