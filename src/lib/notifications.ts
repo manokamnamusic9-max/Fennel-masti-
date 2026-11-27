@@ -63,7 +63,7 @@ export interface AppNotification {
   fromProfilePic: string;
   avatar: string;
   profilePic: string;
-  type: 'like' | 'follow' | 'comment' | 'share' | 'save' | 'verification' | string;
+  type: 'like' | 'follow' | 'comment' | 'share' | 'save' | 'verification' | 'monetization' | string;
   videoId?: string;
   videoThumbnail?: string;
   createdAt: string;
@@ -509,7 +509,7 @@ export const createIsolatedNotification = async (params: {
   senderAliases?: string[];
   senderName: string;
   senderAvatar?: string;
-  type: 'like' | 'follow' | 'comment' | 'share' | 'save' | 'verification' | string;
+  type: 'like' | 'follow' | 'comment' | 'share' | 'save' | 'verification' | 'monetization' | string;
   videoId?: string;
   videoThumbnail?: string;
   comment?: string;
@@ -599,6 +599,7 @@ export const createIsolatedNotification = async (params: {
     type === 'save' ? `${displaySender} saved your video` :
     type === 'share' ? `${displaySender} shared your video` :
     (type === 'verification' || type === 'verify') ? 'Account Verified (Blue Tick)' :
+    (type === 'monetization' || type === 'monetize') ? 'Monetization Enabled (Earning Active)' :
     `${displaySender} sent you a notification`;
 
   const defaultMessage =
@@ -608,6 +609,7 @@ export const createIsolatedNotification = async (params: {
     type === 'save' ? 'saved your video' :
     type === 'share' ? 'shared your video' :
     (type === 'verification' || type === 'verify') ? 'Badhaai ho! Aapka account Masti Video Official dwara verify ho gaya hai aur aapko Blue Tick (Verified Badge) mil gaya hai. 🎉' :
+    (type === 'monetization' || type === 'monetize') ? 'Badhaai ho! Aapka account Masti Video Official dwara successfully monetize ho gaya hai. Ab aap views aur creator rewards se paise kama sakte hain! 💰🎉' :
     'new activity';
 
   let notification: AppNotification = {
@@ -1261,4 +1263,65 @@ export const deliverVerificationAwardNotice = async (params: {
     console.warn('[Notification] deliverVerificationAwardNotice chat failed:', err);
   }
 };
+
+export const deliverMonetizationAwardNotice = async (params: {
+  recipientId: string;
+  recipientAliases: string[];
+  recipientName?: string;
+  recipientAvatar?: string;
+}): Promise<void> => {
+  const { recipientId, recipientAliases, recipientName, recipientAvatar } = params;
+  const adminId = MASTER_CREATOR_ADMIN_MASTIBASE_ID;
+  const adminHandle = MASTER_CREATOR_ADMIN_HANDLE.replace(/^@+/, '');
+  const adminEmail = MASTER_CREATOR_ADMIN_EMAIL;
+  const adminDisplayName = MASTER_CREATOR_ADMIN_DISPLAY_NAME;
+  const adminAvatar = resolveMasterAdminAvatar();
+
+  const title = 'Monetization Enabled (Earning Active)';
+  const messageText =
+    'Badhaai ho! Aapka account Masti Video Official dwara successfully monetize ho gaya hai. Ab aap views aur creator rewards se paise kama sakte hain! 💰🎉';
+  const chatText =
+    'Badhaai ho! 🎉 Aapka account Masti Video Official dwara monetize kar diya gaya hai. Ab aapke videos aur reels par earnings shuru ho chuki hain! 💰✨';
+
+  // 1. Create official Activity Notification
+  try {
+    await createIsolatedNotification({
+      recipientId,
+      recipientAliases,
+      senderId: adminId,
+      senderAliases: [adminId, adminHandle, adminEmail, MASTER_CREATOR_ADMIN_FIREBASE_UID],
+      senderName: adminDisplayName,
+      senderAvatar: adminAvatar,
+      type: 'monetization',
+      title,
+      message: messageText,
+    });
+  } catch (err) {
+    console.warn('[Notification] deliverMonetizationAwardNotice activity failed:', err);
+  }
+
+  // 2. Send official Direct Chat Message
+  try {
+    const { sendDirectChatMessage, chatConversationId } = await import('./chatApi');
+    const convId = chatConversationId(adminId, recipientId);
+    await sendDirectChatMessage({
+      conversationId: convId,
+      senderId: adminId,
+      senderMessagingId: adminId,
+      senderAliases: [adminId, adminHandle, adminEmail, MASTER_CREATOR_ADMIN_FIREBASE_UID],
+      senderName: adminDisplayName,
+      senderAvatar: adminAvatar,
+      recipientId,
+      recipientMessagingId: recipientAliases[0] || recipientId,
+      recipientAliases,
+      recipientName: recipientName || recipientId,
+      recipientAvatar: recipientAvatar || '',
+      text: chatText,
+      clientId: `monetize_award_${normalizeId(recipientId)}`,
+    });
+  } catch (err) {
+    console.warn('[Notification] deliverMonetizationAwardNotice chat failed:', err);
+  }
+};
+
 

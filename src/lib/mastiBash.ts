@@ -578,6 +578,49 @@ export const uploadProfileImageToMastiBash = async (
     } else {
       blob = await (await fetch(imageUri)).blob();
     }
+    if (blob && blob.size > 120_000 && typeof document !== 'undefined' && typeof window !== 'undefined') {
+      try {
+        const compressedBlob = await new Promise<Blob | null>((resolve) => {
+          const objectUrl = URL.createObjectURL(blob!);
+          const img = new window.Image();
+          img.onload = () => {
+            try {
+              const maxDim = 512;
+              const scale = Math.min(1, maxDim / Math.max(img.width || maxDim, img.height || maxDim));
+              const w = Math.max(1, Math.round((img.width || maxDim) * scale));
+              const h = Math.max(1, Math.round((img.height || maxDim) * scale));
+              const canvas = document.createElement('canvas');
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) {
+                URL.revokeObjectURL(objectUrl);
+                resolve(null);
+                return;
+              }
+              ctx.drawImage(img, 0, 0, w, h);
+              canvas.toBlob(
+                (out) => {
+                  URL.revokeObjectURL(objectUrl);
+                  resolve(out && out.size > 0 && out.size < blob!.size ? out : null);
+                },
+                'image/jpeg',
+                0.82,
+              );
+            } catch {
+              URL.revokeObjectURL(objectUrl);
+              resolve(null);
+            }
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(objectUrl);
+            resolve(null);
+          };
+          img.src = objectUrl;
+        });
+        if (compressedBlob) blob = compressedBlob;
+      } catch {}
+    }
     if (blob) formData.append('files', blob, 'avatar.jpg');
 
     const res = await fetch(`${API_BASE}/api/v1/media/upload`, {

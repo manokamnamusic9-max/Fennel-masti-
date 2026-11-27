@@ -123,6 +123,8 @@ interface DirectoryUserRecord {
   aliases: string[];
   isVerified?: boolean;
   verificationAwardedAt?: string;
+  isMonetizationEnabled?: boolean;
+  monetizationAwardedAt?: string;
   lastSeenAt: string;
 }
 
@@ -465,6 +467,7 @@ const upsertDirectoryUser = (input: {
   mastiBaseUserId?: string;
   aliases?: string[];
   isVerified?: boolean;
+  isMonetizationEnabled?: boolean;
 }): DirectoryUserRecord | null => {
   const realAliases = expandRealAliases([
     input.primaryId,
@@ -517,12 +520,20 @@ const upsertDirectoryUser = (input: {
       ? true
       : (input.isVerified !== undefined ? Boolean(input.isVerified) : prev?.isVerified),
     verificationAwardedAt: prev?.verificationAwardedAt,
+    isMonetizationEnabled: isAdminRecord
+      ? true
+      : (input.isMonetizationEnabled !== undefined ? Boolean(input.isMonetizationEnabled) : prev?.isMonetizationEnabled),
+    monetizationAwardedAt: prev?.monetizationAwardedAt,
     lastSeenAt: new Date().toISOString(),
   };
 
   const isNewlyVerified = input.isVerified === true && prev?.isVerified !== true;
   if (input.isVerified === false) {
     delete next.verificationAwardedAt;
+  }
+  const isNewlyMonetized = input.isMonetizationEnabled === true && prev?.isMonetizationEnabled !== true;
+  if (input.isMonetizationEnabled === false) {
+    delete next.monetizationAwardedAt;
   }
 
   usersDirectory[key] = next;
@@ -533,6 +544,13 @@ const upsertDirectoryUser = (input: {
       sendAdminVerificationAward(next);
     } catch (err) {
       console.warn('[Server] Failed to trigger sendAdminVerificationAward:', err);
+    }
+  }
+  if (isNewlyMonetized) {
+    try {
+      sendAdminMonetizationAward(next);
+    } catch (err) {
+      console.warn('[Server] Failed to trigger sendAdminMonetizationAward:', err);
     }
   }
 
@@ -2067,6 +2085,100 @@ function sendAdminVerificationAward(userRecord: DirectoryUserRecord): void {
   saveUsersDirectory(usersDirectory);
 }
 
+function sendAdminMonetizationAward(userRecord: DirectoryUserRecord): void {
+  if (!userRecord || userRecord.monetizationAwardedAt) return;
+  const targetId = userRecord.primaryId || userRecord.userId;
+  if (!targetId || isAdminIdentity(targetId) || isAdminIdentity(userRecord.email)) return;
+
+  const targetAliases = Array.from(
+    new Set(
+      [targetId, userRecord.userId, userRecord.email, userRecord.mastiBaseUserId, ...(userRecord.aliases || [])]
+        .map(normalizeId)
+        .filter(Boolean),
+    ),
+  );
+  if (targetAliases.length === 0) return;
+
+  const chatText =
+    'Badhaai ho! 🎉 Aapka account Masti Video Official dwara monetize kar diya gaya hai. Ab aapke videos aur reels par earnings shuru ho chuki hain! 💰✨';
+  const notifTitle = 'Monetization Enabled (Earning Active)';
+  const notifMsg =
+    'Badhaai ho! Aapka account Masti Video Official dwara successfully monetize ho gaya hai. Ab aap views aur creator rewards earn kar sakte hain! 💰🎉';
+
+  // 1. Send official direct chat message
+  try {
+    const convId = [ADMIN_MASTIBASE_ID, normalizeId(targetId)].sort().join('__');
+    processChatMessageSend({
+      conversationId: convId,
+      senderId: ADMIN_MASTIBASE_ID,
+      senderAliases: [ADMIN_MASTIBASE_ID, ADMIN_HANDLE, ADMIN_EMAIL, ADMIN_FIREBASE_UID],
+      senderName: ADMIN_DISPLAY_NAME,
+      senderAvatar: ADMIN_AVATAR,
+      recipientId: normalizeId(targetId),
+      recipientAliases: targetAliases,
+      recipientName: userRecord.name || targetId,
+      recipientAvatar: userRecord.avatar || '',
+      text: chatText,
+      clientId: `monetize_award_${normalizeId(targetId)}`,
+    });
+  } catch (err) {
+    console.warn('[Server] Error sending monetization chat:', err);
+  }
+
+  // 2. Add Activity notification and broadcast
+  try {
+    const notifId = `notif_monetize_${normalizeId(targetId)}`;
+    const record: StoredNotificationRecord = {
+      notificationId: notifId,
+      id: notifId,
+      recipientId: normalizeId(targetId),
+      recipientAliases: targetAliases,
+      senderId: ADMIN_MASTIBASE_ID,
+      senderAliases: [ADMIN_MASTIBASE_ID, ADMIN_HANDLE, ADMIN_EMAIL, ADMIN_FIREBASE_UID],
+      senderName: ADMIN_DISPLAY_NAME,
+      senderAvatar: ADMIN_AVATAR,
+      fromUserId: `@${ADMIN_HANDLE}`,
+      fromUserName: ADMIN_DISPLAY_NAME,
+      fromProfilePic: ADMIN_AVATAR,
+      avatar: ADMIN_AVATAR,
+      profilePic: ADMIN_AVATAR,
+      type: 'monetization',
+      title: notifTitle,
+      message: notifMsg,
+      isRead: false,
+      read: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    notificationsStore.unshift(record);
+    if (notificationsStore.length > 1000) {
+      notificationsStore = notificationsStore.slice(0, 1000);
+    }
+    saveNotificationsStore(notificationsStore);
+
+    // Push via SSE
+    const notifiedSockets = new Set<Response>();
+    targetAliases.forEach((alias) => {
+      const clients = sseListeners.get(alias);
+      if (!clients) return;
+      clients.forEach((clientRes) => {
+        if (notifiedSockets.has(clientRes)) return;
+        notifiedSockets.add(clientRes);
+        try {
+          clientRes.write(`data: ${JSON.stringify({ type: 'new_notification', notification: record })}\n\n`);
+        } catch {
+          clients.delete(clientRes);
+        }
+      });
+    });
+  } catch (err) {
+    console.warn('[Server] Error creating monetization notification:', err);
+  }
+
+  userRecord.monetizationAwardedAt = new Date().toISOString();
+  saveUsersDirectory(usersDirectory);
+}
+
 // POST /api/admin/verify-user — Give or remove Blue Tick by Masti Video Official Admin
 app.post('/api/admin/verify-user', (req: Request, res: Response) => {
   const { targetUserId, targetAliases = [], isVerified, adminId, adminEmail } = req.body || {};
@@ -2090,6 +2202,41 @@ app.post('/api/admin/verify-user', (req: Request, res: Response) => {
   return res.json({
     success: true,
     isVerified: Boolean(isVerified),
+    user: rec,
+  });
+});
+
+// POST /api/admin/monetize-user — Enable or disable Monetization by Masti Video Official Admin
+app.post('/api/admin/monetize-user', (req: Request, res: Response) => {
+  const { targetUserId, targetAliases = [], isMonetized, adminId, adminEmail } = req.body || {};
+  const isRequesterAdmin = isAdminIdentity(adminId) || isAdminIdentity(adminEmail);
+  if (!isRequesterAdmin) {
+    return res.status(403).json({ success: false, error: 'Unauthorized: Only Masti Video Official Admin can manage monetization.' });
+  }
+
+  const cleanTarget = String(targetUserId || '').trim();
+  if (!cleanTarget) {
+    return res.status(400).json({ success: false, error: 'targetUserId is required.' });
+  }
+
+  const rec = upsertDirectoryUser({
+    primaryId: cleanTarget,
+    userId: cleanTarget,
+    aliases: Array.isArray(targetAliases) ? targetAliases : [cleanTarget],
+    isMonetizationEnabled: Boolean(isMonetized),
+  });
+
+  if (Boolean(isMonetized) && rec) {
+    try {
+      sendAdminMonetizationAward(rec);
+    } catch (err) {
+      console.warn('[Server] Failed to trigger sendAdminMonetizationAward:', err);
+    }
+  }
+
+  return res.json({
+    success: true,
+    isMonetizationEnabled: Boolean(isMonetized),
     user: rec,
   });
 });
@@ -2820,6 +2967,13 @@ app.post('/api/videos/delete', async (req: Request, res: Response) => {
       userId ? String(userId) : undefined,
       userEmail ? String(userEmail) : undefined,
     );
+    try {
+      broadcastWsToAll({
+        type: 'video:deleted',
+        videoId: result.cleanId || targetId,
+        keys: result.keys || [],
+      });
+    } catch {}
     return res.json({
       success: true,
       ...result,
@@ -2838,6 +2992,13 @@ app.delete('/api/videos/:id', async (req: Request, res: Response) => {
     const userId = req.query.userId ? String(req.query.userId) : undefined;
     const userEmail = req.query.userEmail ? String(req.query.userEmail) : undefined;
     const result = await handleServerDeleteVideo(targetId, videoUrl, userId, userEmail);
+    try {
+      broadcastWsToAll({
+        type: 'video:deleted',
+        videoId: result.cleanId || targetId,
+        keys: result.keys || [],
+      });
+    } catch {}
     return res.json({
       success: true,
       ...result,
@@ -2949,6 +3110,11 @@ app.post(
 
       // Probe input video streams and duration
       let videoCodec = '';
+      let videoPixFmt = '';
+      let videoProfile = '';
+      let videoWidth = 0;
+      let videoHeight = 0;
+      let videoStartTime = 0;
       let hasVideoAudio = false;
       let rawDuration = 0;
       try {
@@ -2964,10 +3130,15 @@ app.post(
         const vStream = streams.find((s: any) => s.codec_type === 'video');
         const aStream = streams.find((s: any) => s.codec_type === 'audio');
         videoCodec = String(vStream?.codec_name || '').toLowerCase();
+        videoPixFmt = String(vStream?.pix_fmt || '').toLowerCase();
+        videoProfile = String(vStream?.profile || '').toLowerCase();
+        videoWidth = Number(vStream?.width || 0) || 0;
+        videoHeight = Number(vStream?.height || 0) || 0;
+        videoStartTime = Number(vStream?.start_time ?? probe?.format?.start_time ?? 0) || 0;
         hasVideoAudio = Boolean(aStream);
         const durCandidates = [
-          Number(probe?.format?.duration),
           Number(vStream?.duration),
+          Number(probe?.format?.duration),
           Number(aStream?.duration),
         ].filter((n) => Number.isFinite(n) && n > 0.1);
         if (durCandidates.length > 0) {
@@ -2978,6 +3149,7 @@ app.post(
       }
 
       let hasAudioFile = false;
+      let songAudioDuration = 0;
       if (audioUrl && /^https?:\/\//i.test(audioUrl)) {
         try {
           const audRes = await fetch(audioUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } });
@@ -2985,7 +3157,25 @@ app.post(
             const audArr = Buffer.from(await audRes.arrayBuffer());
             if (audArr.length > 100) {
               fs.writeFileSync(inAudioPath, audArr);
-              hasAudioFile = true;
+              try {
+                const { stdout: audProbeRaw } = await execFileAsync('ffprobe', [
+                  '-v', 'quiet',
+                  '-print_format', 'json',
+                  '-show_format',
+                  '-show_streams',
+                  inAudioPath,
+                ]);
+                const audProbe = JSON.parse(audProbeRaw || '{}');
+                const audStreams = Array.isArray(audProbe.streams) ? audProbe.streams : [];
+                const audStream = audStreams.find((s: any) => s.codec_type === 'audio');
+                if (audStream) {
+                  hasAudioFile = true;
+                  const d = Number(audStream?.duration || audProbe?.format?.duration || 0);
+                  if (Number.isFinite(d) && d > 0.1) songAudioDuration = d;
+                }
+              } catch {
+                hasAudioFile = true;
+              }
             }
           }
         } catch (audErr) {
@@ -2993,15 +3183,44 @@ app.post(
         }
       }
 
+      const safeTrimStart =
+        songAudioDuration > 0.5 && trimStart >= songAudioDuration - 0.3
+          ? (songAudioDuration > 1 ? trimStart % Math.max(1, songAudioDuration - 0.5) : 0)
+          : trimStart;
+      const safeTrimEnd =
+        trimEnd !== null && trimEnd > safeTrimStart
+          ? (songAudioDuration > 0.5 ? Math.min(trimEnd, songAudioDuration) : trimEnd)
+          : null;
+
       const hasSegmentEdits =
         rawDuration > 0.2 &&
         segments.length > 0 &&
         (segments.length > 1 || segments[0].start > 0.005 || segments[0].end < 0.995);
 
-      const ffArgs: string[] = ['-y', '-i', inVideoPath];
+      const segmentTotalDuration = hasSegmentEdits
+        ? segments.reduce((sum, s) => sum + Math.max(0, (s.end - s.start) * rawDuration), 0)
+        : rawDuration;
+
+      // Only stream-copy H.264 when it is guaranteed 8-bit yuv420p browser-safe H.264 with clean timestamps and even dimensions.
+      const isBrowserSafeH264 =
+        videoCodec === 'h264' &&
+        videoPixFmt === 'yuv420p' &&
+        !/10|4:2:2|4:4:4/.test(videoProfile) &&
+        Math.abs(videoStartTime) <= 0.15 &&
+        videoWidth > 0 &&
+        videoHeight > 0 &&
+        videoWidth % 2 === 0 &&
+        videoHeight % 2 === 0;
+      const canCopyVideo = !hasSegmentEdits && isBrowserSafeH264;
+
+      const ffArgs: string[] = [
+        '-y',
+        '-fflags', '+genpts',
+        '-i', inVideoPath,
+      ];
       if (hasAudioFile) {
-        if (trimStart > 0) {
-          ffArgs.push('-ss', trimStart.toFixed(3));
+        if (safeTrimStart > 0) {
+          ffArgs.push('-ss', safeTrimStart.toFixed(3));
         }
         ffArgs.push('-i', inAudioPath);
       }
@@ -3016,33 +3235,40 @@ app.post(
         segments.forEach((seg, idx) => {
           const st = (seg.start * rawDuration).toFixed(3);
           const en = (seg.end * rawDuration).toFixed(3);
-          filters.push(`[0:v]trim=start=${st}:end=${en},setpts=PTS-STARTPTS[vseg${idx}]`);
+          filters.push(`[0:v:0]trim=start=${st}:end=${en},setpts=PTS-STARTPTS[vseg${idx}]`);
           vParts.push(`[vseg${idx}]`);
           if (hasVideoAudio && originalSoundVol > 0.01) {
-            filters.push(`[0:a]atrim=start=${st}:end=${en},asetpts=PTS-STARTPTS[aseg${idx}]`);
+            filters.push(`[0:a:0]atrim=start=${st}:end=${en},asetpts=PTS-STARTPTS[aseg${idx}]`);
             aParts.push(`[aseg${idx}]`);
           }
         });
-        filters.push(`${vParts.join('')}concat=n=${vParts.length}:v=1:a=0[vout]`);
+        filters.push(
+          `${vParts.join('')}concat=n=${vParts.length}:v=1:a=0,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[vout]`,
+        );
         vMap = '[vout]';
         if (aParts.length > 0) {
           filters.push(`${aParts.join('')}concat=n=${aParts.length}:v=0:a=1[aorig_raw]`);
         }
+      } else if (!canCopyVideo) {
+        // Normalize HDR / 10-bit / HEVC / VP9 / odd-dimension gallery videos to crisp 8-bit yuv420p H.264
+        filters.push('[0:v:0]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p,setpts=PTS-STARTPTS[vout]');
+        vMap = '[vout]';
       }
 
-      const origAudioLabel = hasSegmentEdits ? '[aorig_raw]' : '[0:a]';
+      const origAudioLabel = hasSegmentEdits ? '[aorig_raw]' : '[0:a:0]';
 
       if (hasAudioFile && musicVol > 0.01) {
-        const clipFilter = trimEnd !== null
-          ? `atrim=start=0:end=${(trimEnd - trimStart).toFixed(3)},asetpts=PTS-STARTPTS,aloop=loop=-1:size=2000000000,`
-          : `asetpts=PTS-STARTPTS,aloop=loop=-1:size=2000000000,`;
+        const clipFilter =
+          safeTrimEnd !== null && safeTrimEnd > safeTrimStart + 0.1
+            ? `atrim=start=0:end=${(safeTrimEnd - safeTrimStart).toFixed(3)},asetpts=PTS-STARTPTS,aloop=loop=-1:size=10000000,`
+            : `asetpts=PTS-STARTPTS,aloop=loop=-1:size=10000000,`;
         if (hasVideoAudio && originalSoundVol > 0.01 && (!hasSegmentEdits || filters.some((f) => f.includes('[aorig_raw]')))) {
           filters.push(`${origAudioLabel}volume=${originalSoundVol.toFixed(3)}[aorig_vol]`);
-          filters.push(`[1:a]${clipFilter}volume=${musicVol.toFixed(3)}[amusic_vol]`);
+          filters.push(`[1:a:0]${clipFilter}volume=${musicVol.toFixed(3)}[amusic_vol]`);
           filters.push(`[aorig_vol][amusic_vol]amix=inputs=2:duration=first:dropout_transition=0[aout]`);
           aMap = '[aout]';
         } else {
-          filters.push(`[1:a]${clipFilter}volume=${musicVol.toFixed(3)}[aout]`);
+          filters.push(`[1:a:0]${clipFilter}volume=${musicVol.toFixed(3)}[aout]`);
           aMap = '[aout]';
         }
       } else if (hasVideoAudio && originalSoundVol > 0.01) {
@@ -3066,31 +3292,50 @@ app.post(
         ffArgs.push('-an');
       }
 
-      if (!hasSegmentEdits && videoCodec === 'h264') {
+      // Strip data/chapter streams (e.g., Saavn MP4 bin_data chapter track) so container duration matches video duration
+      ffArgs.push('-dn', '-sn', '-map_chapters', '-1');
+
+      if (canCopyVideo) {
         ffArgs.push('-c:v', 'copy');
       } else {
-        ffArgs.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p');
+        ffArgs.push('-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '22', '-pix_fmt', 'yuv420p');
       }
 
       if (hasAudioFile && aMap) {
         ffArgs.push('-shortest');
+        if (segmentTotalDuration > 0.2) {
+          ffArgs.push('-t', segmentTotalDuration.toFixed(3));
+        }
       }
-      ffArgs.push('-movflags', '+faststart', outVideoPath);
+      ffArgs.push('-avoid_negative_ts', 'make_zero', '-movflags', '+faststart', outVideoPath);
 
-      await execFileAsync('ffmpeg', ffArgs, { maxBuffer: 20 * 1024 * 1024 });
+      await execFileAsync('ffmpeg', ffArgs, { maxBuffer: 25 * 1024 * 1024 });
 
-      let outDuration = rawDuration;
+      let outDuration = segmentTotalDuration || rawDuration;
+      let hasValidOutputVideo = false;
       try {
         const { stdout: outProbeRaw } = await execFileAsync('ffprobe', [
           '-v', 'quiet',
           '-print_format', 'json',
           '-show_format',
+          '-show_streams',
           outVideoPath,
         ]);
         const outProbe = JSON.parse(outProbeRaw || '{}');
-        const d = Number(outProbe?.format?.duration);
+        const outStreams = Array.isArray(outProbe.streams) ? outProbe.streams : [];
+        const outVStream = outStreams.find((s: any) => s.codec_type === 'video');
+        hasValidOutputVideo = Boolean(
+          outVStream &&
+            Number(outVStream.width || 0) > 0 &&
+            Number(outVStream.height || 0) > 0,
+        );
+        const d = Number(outVStream?.duration || outProbe?.format?.duration);
         if (Number.isFinite(d) && d > 0.1) outDuration = d;
       } catch {}
+
+      if (!hasValidOutputVideo) {
+        throw new Error('Muxed output missing valid video stream');
+      }
 
       const outBuf = fs.readFileSync(outVideoPath);
       const muxJobId = `mux_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -3236,10 +3481,10 @@ const transcodeAll5QualitiesToDir = async (
   const inputHeadFilter = needsFpsNormalize ? '[0:v]fps=30[vin];[vin]' : '[0:v]';
   const splitLabels = MASTI_QUALITY_PRESETS.map((p) => `[v${p.key}raw]`).join('');
   const splitFilter =
-    `${inputHeadFilter}split=${MASTI_QUALITY_PRESETS.length}${splitLabels};` +
+    `${inputHeadFilter}format=yuv420p,split=${MASTI_QUALITY_PRESETS.length}${splitLabels};` +
     MASTI_QUALITY_PRESETS.map(
       (p) =>
-        `[v${p.key}raw]scale='if(gt(iw,ih),-2,${p.size})':'if(gt(iw,ih),${p.size},-2)':flags=fast_bilinear[v${p.key}]`,
+        `[v${p.key}raw]scale='if(gt(iw,ih),-2,${p.size})':'if(gt(iw,ih),${p.size},-2)':flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2[v${p.key}]`,
     ).join(';');
 
   const ffArgs: string[] = [
@@ -3268,7 +3513,7 @@ const transcodeAll5QualitiesToDir = async (
     } else {
       ffArgs.push('-an');
     }
-    ffArgs.push('-movflags', '+faststart', outPath);
+    ffArgs.push('-dn', '-sn', '-map_chapters', '-1', '-movflags', '+faststart', outPath);
   }
 
   await execFileAsync('ffmpeg', ffArgs, { maxBuffer: 25 * 1024 * 1024 });
@@ -3685,13 +3930,17 @@ app.post(
 );
 
 app.get('/api/videos/feed', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
   try {
     const page = req.query.page || '1';
     const limit = req.query.limit || '20';
     const viewerId = req.query.viewerId ? `&viewerId=${encodeURIComponent(String(req.query.viewerId))}` : '';
     const upstream = await fetch(
-      `https://masti-basen.lovable.app/api/videos/feed?page=${page}&limit=${limit}${viewerId}`,
+      `https://masti-basen.lovable.app/api/videos/feed?page=${page}&limit=${limit}${viewerId}&_t=${Date.now()}`,
       {
+        cache: 'no-store',
         headers: {
           'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
           'Content-Type': 'application/json',
@@ -3946,8 +4195,8 @@ app.get('/privacy-policy', (_req: Request, res: Response) => {
 </head>
 <body>
   <h1>Privacy Policy</h1>
-  <p class="muted">Effective Date: November 2026 &middot; App: Masti Video (com.mastivideo.app)</p>
-  <p>Official Privacy Policy URL: <a href="https://masti-video.vercel.app/privacy-policy" target="_blank" rel="noopener noreferrer">https://masti-video.vercel.app/privacy-policy</a></p>
+  <p class="muted">Effective Date: November 2026 &middot; App: Masti Video (com.mastivideo.app2)</p>
+  <p>Official Privacy Policy URL: <a href="https://masti-video.lovable.app/privacy-policy" target="_blank" rel="noopener noreferrer">https://masti-video.lovable.app/privacy-policy</a></p>
   <p>Masti Video ("we", "our", "us") respects your privacy and is committed to protecting your personal information. This Privacy Policy explains how we collect, use, store, and delete data when you use the Masti Video mobile application and web service.</p>
   <h2>1. Information We Collect</h2>
   <ul>
@@ -3963,7 +4212,7 @@ app.get('/privacy-policy', (_req: Request, res: Response) => {
   <h2>4. Account &amp; Data Deletion</h2>
   <p>You can permanently delete your account directly inside the app under <strong>Settings &rarr; Delete Account</strong>. Upon confirmation, your authentication credentials and local session data are removed immediately.</p>
   <h2>5. Contact Us</h2>
-  <p>For privacy inquiries or data removal requests, contact our support team inside the app via <strong>Settings &rarr; Help &amp; Support &rarr; Chat with Support</strong>, visit <a href="https://masti-video.vercel.app/privacy-policy" target="_blank" rel="noopener noreferrer">https://masti-video.vercel.app/privacy-policy</a>, or email <strong>rajkalikumar8789@gmail.com</strong>.</p>
+  <p>For privacy inquiries or data removal requests, contact our support team inside the app via <strong>Settings &rarr; Help &amp; Support &rarr; Chat with Support</strong>, visit <a href="https://masti-video.lovable.app/privacy-policy" target="_blank" rel="noopener noreferrer">https://masti-video.lovable.app/privacy-policy</a>, or email <strong>rajkalikumar8789@gmail.com</strong>.</p>
 </body>
 </html>`);
 });
@@ -3986,7 +4235,7 @@ app.get('/terms', (_req: Request, res: Response) => {
 </head>
 <body>
   <h1>Terms of Service</h1>
-  <p class="muted">Effective Date: November 2026 &middot; Masti Video (com.mastivideo.app)</p>
+  <p class="muted">Effective Date: November 2026 &middot; Masti Video (com.mastivideo.app2)</p>
   <p>By accessing or using Masti Video, you agree to be bound by these Terms of Service.</p>
   <h2>1. Community Guidelines &amp; Acceptable Use</h2>
   <ul>

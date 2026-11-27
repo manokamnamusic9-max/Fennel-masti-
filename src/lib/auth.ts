@@ -235,6 +235,8 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
     const resolvedMbId = isMasterAdmin
       ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
       : String(loginJson?.mastiBaseUserId || loginJson?.user?.id || '').trim();
+    const resolvedHandle = handleWithAt || (rawHandle ? `@${rawHandle}` : '');
+    const resolvedName = isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : (displayName || resolvedHandle || 'Masti Creator');
     if (resolvedMbId) {
       try {
         if (email) localStorage.setItem(`@masti_uid_map_${email}`, resolvedMbId);
@@ -247,11 +249,38 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
               localStorage.setItem(`@masti_profile_${uid}`, JSON.stringify(parsed));
             }
           }
+          const coreKey = `@masti_profile_core_${uid}`;
+          const existingCoreRaw = localStorage.getItem(coreKey);
+          const existingCore = existingCoreRaw ? JSON.parse(existingCoreRaw) || {} : {};
+          const nextCore = {
+            ...existingCore,
+            accountId: uid,
+            email: existingCore.email || (isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : email),
+            mastiBaseUserId: resolvedMbId,
+            ...(existingCore.userId ? {} : resolvedHandle ? { userId: resolvedHandle, username: resolvedHandle } : {}),
+            ...(existingCore.name && existingCore.name !== 'New User' ? {} : resolvedName ? { name: resolvedName } : {}),
+            ...(existingCore.profileImage ? {} : validAvatar ? { profileImage: validAvatar } : {}),
+          };
+          localStorage.setItem(coreKey, JSON.stringify(nextCore));
+        }
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+          window.dispatchEvent(
+            new CustomEvent('masti-identity-synced', {
+              detail: {
+                uid,
+                mastiBaseUserId: resolvedMbId,
+                email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : email,
+                userId: resolvedHandle,
+                name: resolvedName,
+                avatarUrl: validAvatar || undefined,
+              },
+            }),
+          );
         }
       } catch {}
     }
 
-    if (email && (handleWithAt || validAvatar)) {
+    if (email && (handleWithAt || validAvatar || resolvedMbId)) {
       const syncBody: any = {
         email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : email,
         userId: resolvedMbId || storedCore.mastiBaseUserId || email,
@@ -276,7 +305,7 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
         body: JSON.stringify(syncBody),
       }).catch(() => {});
     }
-    if (dedupeUid) lastSyncAtByUid.set(dedupeUid, Date.now());
+    if (dedupeUid && resolvedMbId) lastSyncAtByUid.set(dedupeUid, Date.now());
     return loginJson;
   } catch (err) {
     console.warn('[Firebase Auth] MastiBase sync error:', err);
@@ -291,6 +320,10 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
 
 const PERSISTENT_SESSION_KEY = '@masti_persistent_user';
 const EXPLICIT_LOGOUT_KEY = '@masti_explicit_logout';
+const AUTH_COOKIE_KEY = 'masti_auth_user';
+const AUTH_LOGOUT_COOKIE_KEY = 'masti_explicit_logout';
+const AUTH_IDB_NAME = 'masti_auth_backup_v1';
+const AUTH_IDB_STORE = 'sessions';
 
 const isValidPersistedAppUser = (parsed: any): boolean => {
   const uid = String(parsed?.uid || '').trim();
@@ -300,43 +333,247 @@ const isValidPersistedAppUser = (parsed: any): boolean => {
   return true;
 };
 
-const persistSessionSnapshot = (appUser: any) => {
-  if (!isValidPersistedAppUser(appUser)) return;
+const readCookieValue = (name: string): string | null => {
+  if (typeof document === 'undefined' || !document.cookie) return null;
   try {
-    const json = JSON.stringify(appUser);
-    localStorage.removeItem(EXPLICIT_LOGOUT_KEY);
-    localStorage.removeItem('@masti_just_logged_out');
-    localStorage.setItem('@masti_current_user', json);
-    localStorage.setItem(PERSISTENT_SESSION_KEY, json);
-    if (typeof window !== 'undefined' && (window as any).AndroidBridge?.saveAuthSession) {
-      (window as any).AndroidBridge.saveAuthSession(json);
+    const prefix = `${name}=`;
+    const parts = document.cookie.split(';');
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (trimmed.startsWith(prefix)) {
+        return decodeURIComponent(trimmed.slice(prefix.length));
+      }
+    }
+  } catch {}
+  return null;
+};
+
+const writeCookieValue = (name: string, value: string, maxAgeSeconds = 31536000) => {
+  if (typeof document === 'undefined') return;
+  try {
+    const encoded = encodeURIComponent(value);
+    const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
+    if (isHttps) {
+      document.cookie = `${name}=${encoded}; max-age=${maxAgeSeconds}; path=/; SameSite=None; Secure`;
+    } else {
+      document.cookie = `${name}=${encoded}; max-age=${maxAgeSeconds}; path=/; SameSite=Lax`;
     }
   } catch {}
 };
 
+const clearCookieValue = (name: string) => {
+  if (typeof document === 'undefined') return;
+  try {
+    const isHttps = typeof window !== 'undefined' && window.location?.protocol === 'https:';
+    if (isHttps) {
+      document.cookie = `${name}=; max-age=0; path=/; SameSite=None; Secure`;
+    } else {
+      document.cookie = `${name}=; max-age=0; path=/; SameSite=Lax`;
+    }
+  } catch {}
+};
+
+const openAuthBackupDb = (): Promise<IDBDatabase | null> => {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') {
+      resolve(null);
+      return;
+    }
+    try {
+      const req = indexedDB.open(AUTH_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(AUTH_IDB_STORE)) {
+            db.createObjectStore(AUTH_IDB_STORE);
+          }
+        } catch {}
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+};
+
+const writeIndexedDbSessionSnapshot = async (userObj: any | null, explicitLogout: boolean) => {
+  const db = await openAuthBackupDb();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(AUTH_IDB_STORE, 'readwrite');
+      const store = tx.objectStore(AUTH_IDB_STORE);
+      store.put(explicitLogout ? '1' : '0', 'explicit_logout');
+      if (userObj && !explicitLogout) {
+        store.put(JSON.stringify(userObj), 'current_user');
+      } else {
+        store.delete('current_user');
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    });
+  } catch {}
+  try {
+    db.close();
+  } catch {}
+};
+
+const readIndexedDbSessionSnapshot = async (): Promise<any | null> => {
+  const db = await openAuthBackupDb();
+  if (!db) return null;
+  try {
+    return await new Promise<any | null>((resolve) => {
+      const tx = db.transaction(AUTH_IDB_STORE, 'readonly');
+      const store = tx.objectStore(AUTH_IDB_STORE);
+      const logoutReq = store.get('explicit_logout');
+      const userReq = store.get('current_user');
+      tx.oncomplete = () => {
+        try {
+          if (logoutReq.result === '1') {
+            resolve(null);
+            return;
+          }
+          const raw = userReq.result;
+          if (typeof raw === 'string' && raw) {
+            const parsed = JSON.parse(raw);
+            if (isValidPersistedAppUser(parsed)) {
+              resolve(parsed);
+              return;
+            }
+          }
+        } catch {}
+        resolve(null);
+      };
+      tx.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
+    });
+  } catch {
+    return null;
+  } finally {
+    try {
+      db.close();
+    } catch {}
+  }
+};
+
+const hasExplicitLogoutFlag = (): boolean => {
+  try {
+    if (localStorage.getItem(EXPLICIT_LOGOUT_KEY) === '1' || localStorage.getItem('@masti_just_logged_out') === '1') {
+      return true;
+    }
+  } catch {}
+  if (readCookieValue(AUTH_LOGOUT_COOKIE_KEY) === '1') {
+    return true;
+  }
+  return false;
+};
+
+const persistSessionSnapshot = (appUser: any) => {
+  if (!isValidPersistedAppUser(appUser)) return;
+  try {
+    const json = JSON.stringify(appUser);
+    try {
+      localStorage.removeItem(EXPLICIT_LOGOUT_KEY);
+      localStorage.removeItem('@masti_just_logged_out');
+      localStorage.setItem('@masti_current_user', json);
+      localStorage.setItem(PERSISTENT_SESSION_KEY, json);
+    } catch {}
+    try {
+      sessionStorage.setItem(PERSISTENT_SESSION_KEY, json);
+    } catch {}
+    clearCookieValue(AUTH_LOGOUT_COOKIE_KEY);
+    writeCookieValue(AUTH_COOKIE_KEY, json);
+    if (typeof window !== 'undefined') {
+      (window as any).__MASTI_NATIVE_AUTH_SESSION__ = json;
+      if ((window as any).AndroidBridge?.saveAuthSession) {
+        (window as any).AndroidBridge.saveAuthSession(json);
+      }
+    }
+    void writeIndexedDbSessionSnapshot(appUser, false);
+  } catch {}
+};
+
+export const updatePersistedSessionProfile = (updates: {
+  uid: string;
+  displayName?: string;
+  photoURL?: string;
+}) => {
+  const uid = String(updates?.uid || '').trim();
+  if (!uid) return;
+  const base =
+    currentUser && currentUser.uid === uid
+      ? currentUser
+      : readPersistentSessionSnapshot();
+  if (!base || base.uid !== uid) return;
+  const next = {
+    ...base,
+    ...(updates.displayName ? { displayName: updates.displayName } : {}),
+    ...(updates.photoURL ? { photoURL: updates.photoURL } : {}),
+  };
+  currentUser = next;
+  persistSessionSnapshot(next);
+};
+
+const readNativeBridgeSessionRaw = (): string | null => {
+  if (typeof window === 'undefined') return null;
+  try {
+    const win = window as any;
+    const fromBridge =
+      typeof win.AndroidBridge?.getAuthSession === 'function'
+        ? win.AndroidBridge.getAuthSession()
+        : null;
+    if (fromBridge && typeof fromBridge === 'string' && fromBridge.trim()) {
+      return fromBridge;
+    }
+    const fromInjected = win.__MASTI_NATIVE_AUTH_SESSION__;
+    if (fromInjected && typeof fromInjected === 'string' && fromInjected.trim()) {
+      return fromInjected;
+    }
+  } catch {}
+  return null;
+};
+
 const readPersistentSessionSnapshot = (): any | null => {
   try {
-    if (localStorage.getItem(EXPLICIT_LOGOUT_KEY) === '1') {
+    // Native Android SharedPreferences is authoritative when present (it returns "" on explicit logout).
+    const nativeRaw = readNativeBridgeSessionRaw();
+    if (nativeRaw) {
+      try {
+        const parsedNative = JSON.parse(nativeRaw);
+        if (isValidPersistedAppUser(parsedNative)) {
+          persistSessionSnapshot(parsedNative);
+          return parsedNative;
+        }
+      } catch {}
+    }
+
+    if (hasExplicitLogoutFlag()) {
       return null;
     }
-    const candidates = [
-      localStorage.getItem(PERSISTENT_SESSION_KEY),
-      localStorage.getItem('@masti_current_user'),
-      typeof window !== 'undefined' && (window as any).AndroidBridge?.getAuthSession
-        ? (window as any).AndroidBridge.getAuthSession()
-        : null,
-    ];
+
+    const candidates: Array<string | null> = [];
+    try {
+      candidates.push(localStorage.getItem(PERSISTENT_SESSION_KEY));
+      candidates.push(localStorage.getItem('@masti_current_user'));
+    } catch {}
+    try {
+      candidates.push(sessionStorage.getItem(PERSISTENT_SESSION_KEY));
+    } catch {}
+    candidates.push(readCookieValue(AUTH_COOKIE_KEY));
+
     for (const raw of candidates) {
       if (!raw || typeof raw !== 'string') continue;
       try {
         const parsed = JSON.parse(raw);
         if (isValidPersistedAppUser(parsed)) {
-          // Ensure all mirrors stay populated
           const normalized = JSON.stringify(parsed);
           try {
             localStorage.setItem('@masti_current_user', normalized);
             localStorage.setItem(PERSISTENT_SESSION_KEY, normalized);
           } catch {}
+          writeCookieValue(AUTH_COOKIE_KEY, normalized);
           return parsed;
         }
       } catch {}
@@ -354,8 +591,17 @@ const clearPersistentSessionSnapshot = () => {
     localStorage.removeItem('@masti_saved_profile_dp');
   } catch {}
   try {
-    if (typeof window !== 'undefined' && (window as any).AndroidBridge?.clearAuthSession) {
-      (window as any).AndroidBridge.clearAuthSession();
+    sessionStorage.removeItem(PERSISTENT_SESSION_KEY);
+  } catch {}
+  clearCookieValue(AUTH_COOKIE_KEY);
+  writeCookieValue(AUTH_LOGOUT_COOKIE_KEY, '1');
+  void writeIndexedDbSessionSnapshot(null, true);
+  try {
+    if (typeof window !== 'undefined') {
+      delete (window as any).__MASTI_NATIVE_AUTH_SESSION__;
+      if ((window as any).AndroidBridge?.clearAuthSession) {
+        (window as any).AndroidBridge.clearAuthSession();
+      }
     }
   } catch {}
 };
@@ -377,6 +623,36 @@ if (auth?.currentUser) {
 }
 let firebaseAuthResolved = Boolean(auth?.currentUser || currentUser);
 let silentGoogleAttempted = false;
+const authReadyWaiters: Array<() => void> = [];
+
+const markAuthResolved = () => {
+  firebaseAuthResolved = true;
+  while (authReadyWaiters.length > 0) {
+    const fn = authReadyWaiters.shift();
+    try {
+      fn?.();
+    } catch {}
+  }
+};
+
+export const waitForAuthReady = (timeoutMs = 700): Promise<any> => {
+  if (appAuth.currentUser || firebaseAuthResolved) {
+    return Promise.resolve(appAuth.currentUser);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve(appAuth.currentUser);
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    authReadyWaiters.push(() => {
+      clearTimeout(timer);
+      finish();
+    });
+  });
+};
 
 const attemptNativeSilentGoogleRestore = () => {
   if (silentGoogleAttempted || !auth || typeof window === 'undefined') return;
@@ -406,21 +682,47 @@ const notifyAuthListeners = (user: any, force = false) => {
   authListeners.forEach((fn) => fn(user));
 };
 
+if (typeof window !== 'undefined') {
+  (window as any).__onNativeAuthSessionRestored = (rawJson: string) => {
+    if (!rawJson || typeof rawJson !== 'string') return;
+    try {
+      const parsed = JSON.parse(rawJson);
+      if (isValidPersistedAppUser(parsed)) {
+        const hadNoUser = !currentUser?.uid || currentUser.uid !== parsed.uid;
+        currentUser = parsed;
+        persistSessionSnapshot(parsed);
+        markAuthResolved();
+        if (hadNoUser) {
+          notifyAuthListeners(parsed, true);
+        }
+        if (parsed.providerId === 'google.com') {
+          attemptNativeSilentGoogleRestore();
+        }
+        void syncUserWithMastiBase(parsed);
+      }
+    } catch {}
+  };
+}
+
 try {
   if (auth) {
-    firebaseOnAuthStateChanged(auth, (fbUser) => {
-      firebaseAuthResolved = true;
+    firebaseOnAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
         const appUser = toAppUser(fbUser);
         currentUser = appUser;
         persistSessionSnapshot(appUser);
+        markAuthResolved();
         notifyAuthListeners(appUser);
         void syncUserWithMastiBase(fbUser);
       } else {
-        const restored = readPersistentSessionSnapshot();
+        let restored = readPersistentSessionSnapshot();
+        if (!restored && !hasExplicitLogoutFlag()) {
+          restored = await readIndexedDbSessionSnapshot();
+        }
         if (restored) {
           currentUser = restored;
           persistSessionSnapshot(restored);
+          markAuthResolved();
           notifyAuthListeners(restored);
           if (restored.providerId === 'google.com') {
             attemptNativeSilentGoogleRestore();
@@ -432,15 +734,16 @@ try {
             localStorage.removeItem('@masti_current_user');
             localStorage.removeItem(PERSISTENT_SESSION_KEY);
           } catch {}
+          markAuthResolved();
           notifyAuthListeners(null);
         }
       }
     });
   } else {
-    firebaseAuthResolved = true;
+    markAuthResolved();
   }
 } catch (e) {
-  firebaseAuthResolved = true;
+  markAuthResolved();
   console.warn('[Firebase Auth Init] Listener error:', e);
 }
 
@@ -458,7 +761,7 @@ export const appAuth = {
 
 export const onAuthStateChanged = (_auth: any, callback: (user: any) => void) => {
   authListeners.push(callback);
-  if (firebaseAuthResolved) {
+  if (firebaseAuthResolved || appAuth.currentUser) {
     setTimeout(() => {
       const user = appAuth.currentUser;
       lastNotifiedUid = user?.uid ? String(user.uid) : null;

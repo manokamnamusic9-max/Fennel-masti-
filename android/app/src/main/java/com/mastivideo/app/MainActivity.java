@@ -369,22 +369,13 @@ public class MainActivity extends BridgeActivity {
                 prefs.edit()
                     .putString(AUTH_SESSION_KEY, userJson)
                     .putBoolean(AUTH_EXPLICIT_LOGOUT_KEY, false)
-                    .apply();
+                    .commit();
             } catch (Exception ignored) {}
         }
 
         @JavascriptInterface
         public String getAuthSession() {
-            try {
-                SharedPreferences prefs = getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
-                if (prefs.getBoolean(AUTH_EXPLICIT_LOGOUT_KEY, false)) {
-                    return "";
-                }
-                String stored = prefs.getString(AUTH_SESSION_KEY, "");
-                return stored != null ? stored : "";
-            } catch (Exception ignored) {
-                return "";
-            }
+            return readStoredAuthSessionJson();
         }
 
         @JavascriptInterface
@@ -394,9 +385,36 @@ public class MainActivity extends BridgeActivity {
                 prefs.edit()
                     .remove(AUTH_SESSION_KEY)
                     .putBoolean(AUTH_EXPLICIT_LOGOUT_KEY, true)
-                    .apply();
+                    .commit();
             } catch (Exception ignored) {}
         }
+    }
+
+    private String readStoredAuthSessionJson() {
+        try {
+            SharedPreferences prefs = getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE);
+            if (prefs.getBoolean(AUTH_EXPLICIT_LOGOUT_KEY, false)) {
+                return "";
+            }
+            String stored = prefs.getString(AUTH_SESSION_KEY, "");
+            return stored != null ? stored : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private void pushStoredAuthSessionToWebView() {
+        final String stored = readStoredAuthSessionJson();
+        if (stored == null || stored.trim().isEmpty()) return;
+        if (this.bridge == null || this.bridge.getWebView() == null) return;
+        final String script = "try{window.__MASTI_NATIVE_AUTH_SESSION__="
+            + JSONObject.quote(stored)
+            + ";window.__onNativeAuthSessionRestored&&window.__onNativeAuthSessionRestored(window.__MASTI_NATIVE_AUTH_SESSION__);}catch(e){}";
+        this.bridge.getWebView().post(() -> {
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                this.bridge.getWebView().evaluateJavascript(script, null);
+            }
+        });
     }
 
     private void dispatchSilentGoogleResultToWeb(
@@ -545,15 +563,8 @@ public class MainActivity extends BridgeActivity {
             return NotificationManagerCompat.from(this).areNotificationsEnabled();
         }
         if ("media".equals(key)) {
-            if (Build.VERSION.SDK_INT >= 34) {
-                boolean fullImages = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED;
-                boolean fullVideo = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED;
-                boolean selected = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED;
-                return (fullImages && fullVideo) || selected;
-            }
             if (Build.VERSION.SDK_INT >= 33) {
-                return ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED
-                    && ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED;
+                return true;
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 return ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
@@ -602,15 +613,12 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         if ("media".equals(permissionKey)) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                dispatchPermissionResultToWeb("media", true);
+                return;
+            }
             List<String> perms = new ArrayList<>();
-            if (Build.VERSION.SDK_INT >= 34) {
-                perms.add(Manifest.permission.READ_MEDIA_IMAGES);
-                perms.add(Manifest.permission.READ_MEDIA_VIDEO);
-                perms.add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED);
-            } else if (Build.VERSION.SDK_INT >= 33) {
-                perms.add(Manifest.permission.READ_MEDIA_IMAGES);
-                perms.add(Manifest.permission.READ_MEDIA_VIDEO);
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 perms.add(Manifest.permission.READ_EXTERNAL_STORAGE);
                 if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
                     perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
@@ -851,6 +859,14 @@ public class MainActivity extends BridgeActivity {
                 public void onPageCommitVisible(WebView view, String url) {
                     super.onPageCommitVisible(view, url);
                     pushSafeAreaTopToWebView(lastTopInsetDp);
+                    pushStoredAuthSessionToWebView();
+                }
+
+                @Override
+                public void onPageLoaded(WebView webView) {
+                    super.onPageLoaded(webView);
+                    pushSafeAreaTopToWebView(lastTopInsetDp);
+                    pushStoredAuthSessionToWebView();
                 }
             });
         }
@@ -1078,6 +1094,7 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         applyEdgeToEdgeCutoutMode();
         ViewCompat.requestApplyInsets(getWindow().getDecorView());
+        pushStoredAuthSessionToWebView();
     }
 
     @Override

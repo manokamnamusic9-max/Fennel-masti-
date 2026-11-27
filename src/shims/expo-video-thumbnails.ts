@@ -64,12 +64,12 @@ const extractWebFrame = (
           }
         }
       } catch {}
-      finish(sourceUri, 720, 1280);
+      finish('', 720, 1280);
     };
 
     const timer = setTimeout(() => {
       if (video.readyState >= 2) drawCurrentFrame();
-      else finish(sourceUri, 720, 1280);
+      else finish('', 720, 1280);
     }, 3500);
 
     const handleLoadedData = () => {
@@ -92,7 +92,7 @@ const extractWebFrame = (
 
     video.addEventListener('loadeddata', handleLoadedData, { once: true });
     video.addEventListener('seeked', drawCurrentFrame, { once: true });
-    video.addEventListener('error', () => finish(sourceUri, 720, 1280), { once: true });
+    video.addEventListener('error', () => finish('', 720, 1280), { once: true });
     video.src = sourceUri;
     try {
       video.load();

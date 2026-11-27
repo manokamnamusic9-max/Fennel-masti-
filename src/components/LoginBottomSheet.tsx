@@ -16,6 +16,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import {
+  appAuth,
   confirmPhoneOtp,
   forgotPassword,
   sendPhoneOtp,
@@ -73,6 +74,10 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
 
   useEffect(() => {
     if (visible) {
+      if (appAuth.currentUser?.uid) {
+        onLogin();
+        return;
+      }
       setError('');
       setLoading(false);
       setGoogleLoading(false);
@@ -83,7 +88,7 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
       confirmationRef.current = null;
       setOtpSent(false);
     }
-  }, [visible]);
+  }, [visible, onLogin]);
 
   useEffect(() => {
     if (visible) {
@@ -625,7 +630,7 @@ export default function LoginBottomSheet({ visible, onClose, onLogin }: LoginBot
                   style={styles.legalNoticeRow}
                   activeOpacity={0.75}
                   onPress={() => {
-                    const privacyUrl = 'https://masti-video.vercel.app/privacy-policy';
+                    const privacyUrl = 'https://masti-video.lovable.app/privacy-policy';
                     try {
                       const nativeBridge =
                         typeof window !== 'undefined' ? (window as any).AndroidBridge : undefined;

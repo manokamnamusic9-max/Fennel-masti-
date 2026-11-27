@@ -735,7 +735,7 @@ export const saveLocalDeletedVideoIds = (keys: Array<string | undefined | null>)
 export const fetchServerDeletedVideoIds = async (): Promise<Record<string, boolean>> => {
   const localMap = getLocalDeletedVideoIdsMap();
   try {
-    const res = await fetch('/api/videos/deleted');
+    const res = await fetch(`/api/videos/deleted?_t=${Date.now()}`, { cache: 'no-store' });
     if (!res.ok) return localMap;
     const data = await res.json();
     const serverMap = data?.deletedIds;
@@ -929,7 +929,8 @@ export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) 
     !(window.location?.protocol === 'capacitor:' || (window.location?.hostname === 'localhost' && !window.location?.port));
   try {
     let res: Response | null = null;
-    const remoteFeedUrl = `${API_BASE}/api/videos/feed?page=${page}&limit=${limit}${viewerParam}`;
+    const cacheBust = `&_t=${Date.now()}`;
+    const remoteFeedUrl = `${API_BASE}/api/videos/feed?page=${page}&limit=${limit}${viewerParam}${cacheBust}`;
     try {
       res = await fetchFeedWithTimeout(remoteFeedUrl, { headers: apiHeaders() }, 10000);
     } catch {
@@ -939,7 +940,11 @@ export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) 
     if ((!res || !res.ok) && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       await new Promise((resolve) => setTimeout(resolve, 500));
       try {
-        res = await fetchFeedWithTimeout(remoteFeedUrl, { headers: apiHeaders() }, 10000);
+        res = await fetchFeedWithTimeout(
+          `${API_BASE}/api/videos/feed?page=${page}&limit=${limit}${viewerParam}&_t=${Date.now()}`,
+          { headers: apiHeaders() },
+          10000,
+        );
       } catch {
         res = null;
       }
@@ -947,7 +952,11 @@ export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) 
 
     if ((!res || !res.ok) && canTryRelativeProxy) {
       try {
-        res = await fetchFeedWithTimeout(`/api/videos/feed?page=${page}&limit=${limit}${viewerParam}`, {}, 5000).catch(() => null);
+        res = await fetchFeedWithTimeout(
+          `/api/videos/feed?page=${page}&limit=${limit}${viewerParam}&_t=${Date.now()}`,
+          {},
+          5000,
+        ).catch(() => null);
       } catch {}
     }
 
@@ -1155,6 +1164,11 @@ export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) 
       return result;
     }
     if (res && res.ok) {
+      if (page === 1) {
+        try {
+          localStorage.setItem('@masti_media_videos_v3', '[]');
+        } catch {}
+      }
       const emptyLive: any = [];
       emptyLive.videos = emptyLive;
       emptyLive.page = page;
@@ -1546,7 +1560,8 @@ export const deleteMastiBaseVideo = async (
 
 export const getMastiBaseBookmarks = async (email: string) => {
   try {
-    const res = await fetch(`${API_BASE}/api/v1/social/bookmarks/${encodeURIComponent(email)}`, {
+    const res = await fetch(`${API_BASE}/api/v1/social/bookmarks/${encodeURIComponent(email)}?_t=${Date.now()}`, {
+      cache: 'no-store',
       headers: apiHeaders(),
     });
     const data = await res.json();
@@ -3286,13 +3301,33 @@ export const resolveOwnMastiBaseProfile = async (identity: {
   const candidates = Array.from(new Set(rawCandidates));
   if (candidates.length === 0) return null;
 
+  const isRealProfile = (profile: any) => {
+    if (!profile || profile.lookupFailed) return false;
+    const hasRealUsrId = Boolean(profile.mastiBaseUserId && String(profile.mastiBaseUserId).startsWith('usr_'));
+    return Boolean(!profile.isSyntheticStub && (hasRealUsrId || profile.isVerified || (profile.email && !String(profile.email).endsWith('@mastiapp.io'))));
+  };
+
+  const primaryId = isAdminLookup
+    ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+    : (identity.mastiBaseUserId || cachedUsrId || '');
+  if (primaryId) {
+    const primaryProfile: any = await getMastiBaseProfile(String(primaryId).trim()).catch(() => null);
+    if (isRealProfile(primaryProfile)) {
+      return primaryProfile;
+    }
+  }
+
+  const remaining = candidates.filter((c) => c !== primaryId);
+  if (remaining.length === 0) return null;
+
+  const results = await Promise.all(
+    remaining.map((cand) => getMastiBaseProfile(cand).catch(() => null)),
+  );
   let fallbackProfile: any = null;
-  for (const cand of candidates) {
-    const profile: any = await getMastiBaseProfile(cand).catch(() => null);
+  for (const profile of results) {
     if (!profile || profile.lookupFailed) continue;
     if (!fallbackProfile) fallbackProfile = profile;
-    const hasRealUsrId = Boolean(profile.mastiBaseUserId && String(profile.mastiBaseUserId).startsWith('usr_'));
-    if (!profile.isSyntheticStub && (hasRealUsrId || profile.isVerified || (profile.email && !String(profile.email).endsWith('@mastiapp.io')))) {
+    if (isRealProfile(profile)) {
       return profile;
     }
   }
@@ -3354,8 +3389,8 @@ export const syncMastiBaseUser = async (profileData: {
   let detectedVerified = isAdminSync;
 
   try {
-    // 1. Ensure user exists and capture permanent mastiBaseUserId if firebaseUid is provided
-    if (profileData.firebaseUid) {
+    // 1. Ensure user exists and capture permanent mastiBaseUserId if not yet resolved
+    if (profileData.firebaseUid && !resolvedMastiBaseId) {
       const loginPayload: Record<string, any> = {
         firebaseUid: profileData.firebaseUid,
         email,
@@ -3383,7 +3418,7 @@ export const syncMastiBaseUser = async (profileData: {
       }
     }
 
-    // 2. Sync user profile via /api/v1/social/user/sync (updates user.name, user.avatarUrl via userAvatar, bio, socialLinks)
+    // 2. Sync user profile via /api/v1/social/user/sync AND /api/auth/email-sync in parallel
     const socialSyncPayload: Record<string, any> = {
       email,
       userEmail: email,
@@ -3403,11 +3438,33 @@ export const syncMastiBaseUser = async (profileData: {
       socialSyncPayload.socialLinks = profileData.socialLinks;
     }
 
-    const socialRes = await fetch(`${API_BASE}/api/v1/social/user/sync`, {
+    const socialPromise = fetch(`${API_BASE}/api/v1/social/user/sync`, {
       method: 'POST',
       headers: apiHeaders(),
       body: JSON.stringify(socialSyncPayload),
     });
+
+    const emailSyncPayload: Record<string, any> | null = email
+      ? {
+          email,
+          firebaseUid: profileData.firebaseUid || undefined,
+          name: mastiBashUserLabel,
+          username: cleanHandle || undefined,
+          userName: mastiBashUserLabel,
+          bio: profileData.bio ?? '',
+          ...(validRemoteAvatar ? { avatarUrl: validRemoteAvatar, userAvatar: validRemoteAvatar } : {}),
+        }
+      : null;
+
+    const emailPromise = emailSyncPayload
+      ? fetch(`${API_BASE}/api/auth/email-sync`, {
+          method: 'POST',
+          headers: apiHeaders(),
+          body: JSON.stringify(emailSyncPayload),
+        })
+      : Promise.resolve(null);
+
+    const [socialRes, emailRes] = await Promise.all([socialPromise, emailPromise]);
     if (!socialRes.ok) {
       console.warn('[MastiBase API] social/user/sync returned status:', socialRes.status);
     }
@@ -3420,26 +3477,8 @@ export const syncMastiBaseUser = async (profileData: {
       }
     }
 
-    // 3. Also call /api/auth/email-sync so auth-table name and avatarUrl match identically
     let emailOk = false;
-    if (email) {
-      const emailSyncPayload: Record<string, any> = {
-        email,
-        firebaseUid: profileData.firebaseUid || undefined,
-        name: mastiBashUserLabel,
-        username: cleanHandle || undefined,
-        userName: mastiBashUserLabel,
-        bio: profileData.bio ?? '',
-      };
-      if (validRemoteAvatar) {
-        emailSyncPayload.avatarUrl = validRemoteAvatar;
-        emailSyncPayload.userAvatar = validRemoteAvatar;
-      }
-      const emailRes = await fetch(`${API_BASE}/api/auth/email-sync`, {
-        method: 'POST',
-        headers: apiHeaders(),
-        body: JSON.stringify(emailSyncPayload),
-      });
+    if (emailRes) {
       emailOk = emailRes.ok;
       if (!emailRes.ok) {
         console.warn('[MastiBase API] email-sync returned status:', emailRes.status);
@@ -3535,9 +3574,13 @@ export const searchMastiBase = async (q: string, type = 'all') => {
       'masti video official'.includes(cleanQ) ||
       'rajkalikumar8789'.includes(cleanQ));
   try {
-    const res = await fetch(`${API_BASE}/api/v1/search?query=${encodeURIComponent(q)}&type=${encodeURIComponent(type)}`, {
-      headers: apiHeaders(),
-    });
+    const res = await fetch(
+      `${API_BASE}/api/v1/search?query=${encodeURIComponent(q)}&type=${encodeURIComponent(type)}&_t=${Date.now()}`,
+      {
+        cache: 'no-store',
+        headers: apiHeaders(),
+      },
+    );
     const data = await res.json();
     if (data && data.success) {
       const results = Array.isArray(data.results) ? data.results : [];

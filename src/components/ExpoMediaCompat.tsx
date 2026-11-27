@@ -48,6 +48,14 @@ export const Video = forwardRef<any, any>((props, ref) => {
 
   useEffect(() => {
     fixingInfinityDurRef.current = false;
+    const el = videoElRef.current;
+    if (el && el.readyState >= 2 && uri) {
+      queueMicrotask(() => {
+        if (!unmountedRef.current && videoElRef.current === el && el.readyState >= 2) {
+          props.onReadyForDisplay?.();
+        }
+      });
+    }
   }, [uri]);
 
   useImperativeHandle(ref, () => ({
@@ -321,6 +329,13 @@ export const Video = forwardRef<any, any>((props, ref) => {
           onSeeked={() => emitStatusUpdate(false)}
           onLoadedData={handleCanPlay}
           onCanPlay={handleCanPlay}
+          onPlaying={() => {
+            applyPlaybackRate();
+            if (!fixingInfinityDurRef.current) {
+              props.onReadyForDisplay?.();
+            }
+            emitStatusUpdate(false);
+          }}
           onPlay={() => {
             applyPlaybackRate();
             emitStatusUpdate(false);

@@ -93,7 +93,7 @@ import {
   useAppLanguage,
 } from '../lib/i18n';
 
-const OFFICIAL_PRIVACY_POLICY_URL = 'https://masti-video.vercel.app/privacy-policy';
+const OFFICIAL_PRIVACY_POLICY_URL = 'https://masti-video.lovable.app/privacy-policy';
 
 const openOfficialPrivacyPolicy = () => {
   try {

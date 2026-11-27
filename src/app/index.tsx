@@ -62,7 +62,7 @@ import ReelsTabIcon from '../components/ReelsTabIcon';
 import LoginBottomSheet from '../components/LoginBottomSheet';
 import MarqueeSongTitle from '../components/MarqueeSongTitle';
 import { useSuccessToast } from '../components/SuccessToastProvider';
-import { appAuth, completeGoogleRedirectSignIn, isGoogleRedirectPending, onAuthStateChanged } from '../lib/auth';
+import { appAuth, completeGoogleRedirectSignIn, isGoogleRedirectPending, onAuthStateChanged, updatePersistedSessionProfile, waitForAuthReady } from '../lib/auth';
 import { db, collection, addDoc, onSnapshot, query, orderBy, serverTimestamp, where, doc, updateDoc, setDoc, arrayUnion, writeBatch, getDocs, getDoc, runTransaction, deleteDoc } from '../lib/localStore';
 import { getMastiAudios, uploadEditedVideoToMastiBash, uploadProfileImageToMastiBash, uploadThumbnailToMastiBash, uploadVideoToMastiBash } from '../lib/mastiBash';
 import {
@@ -96,6 +96,7 @@ import {
   searchMastiBase,
   syncMastiBaseUser,
   parseMastiBaseVerifiedFlag,
+  parseMastiBaseMonetizationFlag,
   getLocalVideoSongMetadataMap,
   saveLocalVideoSongMetadata,
   fetchServerVideoSongMetadata,
@@ -142,6 +143,7 @@ import {
   createIsolatedNotification,
   dedupeNotificationsSemantic,
   deliverVerificationAwardNotice,
+  deliverMonetizationAwardNotice,
   dismissUserNotifications,
   fetchUserNotifications,
   isNotificationDismissed,
@@ -1166,7 +1168,9 @@ const dedupeFollowDocs = (
 
 const isRenderableThumbnail = (uri: any) => {
   if (typeof uri !== 'string' || !uri.trim()) return false;
-  const path = uri.trim().split('?')[0].toLowerCase();
+  const trimmed = uri.trim();
+  if (/^data:video\//i.test(trimmed)) return false;
+  const path = trimmed.split('?')[0].toLowerCase();
   return !/\.(mp4|mov|m4v|webm|avi|mkv)(?:$|\/)/.test(path);
 };
 
@@ -4118,7 +4122,10 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   );
   const [isFeedInitialLoading, setIsFeedInitialLoading] = useState(true);
   const [isLiveFeedLoaded, setIsLiveFeedLoaded] = useState(false);
+  const [liveFeedSyncEpoch, setLiveFeedSyncEpoch] = useState(0);
   const liveFeedLoadedRef = useRef(false);
+  const liveFeedHasMoreRef = useRef(false);
+  const inFlightFeedFetchRef = useRef<Promise<{ isError: boolean; error?: any }> | null>(null);
   const feedConnectivityRef = useRef<'checking' | 'online' | 'offline'>(
     typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'online',
   );
@@ -4274,6 +4281,27 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
               recipientAliases: ownVerifiedKeys,
               recipientName: profile.name || userId,
               recipientAvatar: profile.avatarUrl || profile.profileImage || profileImage,
+            });
+          }
+        } catch {}
+      }
+
+      const isMonetized =
+        parseMastiBaseMonetizationFlag(profile) === true ||
+        parseMastiBaseMonetizationFlag(profile?.monetization) === true;
+      if (isMonetized && !isMasterCreatorAdminIdentity(accountId, effectiveEmail, resolvedMastiId, userId)) {
+        const primaryOwnId = accountId || resolvedMastiId || userId;
+        const monetizedNotifiedKey = `@masti_monetized_notified_${primaryOwnId}`;
+        try {
+          if (!localStorage.getItem(monetizedNotifiedKey)) {
+            localStorage.setItem(monetizedNotifiedKey, 'true');
+            void deliverMonetizationAwardNotice({
+              recipientId: primaryOwnId,
+              recipientAliases: ownVerifiedKeys,
+              recipientName: profile.name || userId,
+              recipientAvatar: profile.avatarUrl || profile.profileImage || profileImage,
+            }).then(() => {
+              void chatConversationsRefetchRef.current?.();
             });
           }
         } catch {}
@@ -5142,11 +5170,26 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         void refreshSelectedProfileFollowsRef.current();
         return;
       }
+      if (evt.type === 'video:deleted' || evt.type === 'feed:updated') {
+        const deletedKeys = [
+          evt.videoId,
+          ...(Array.isArray(evt.keys) ? evt.keys : []),
+        ].filter(Boolean);
+        if (deletedKeys.length > 0) {
+          const nextDeleted = saveLocalDeletedVideoIds(deletedKeys);
+          setDeletedVideoIds((prev) => ({ ...prev, ...nextDeleted }));
+          setVideos((prev) => prev.filter((v) => !isDeletedVideoRecord(v, nextDeleted)));
+          setBackendVideos((prev) => prev.filter((v) => !isDeletedVideoRecord(v, nextDeleted)));
+        }
+        void refetchBackendVideos();
+        return;
+      }
       if (evt.type === 'reconnected') {
         void queryClient.invalidateQueries({ queryKey: ['getChatConversationMessages'] });
         void queryClient.invalidateQueries({ queryKey: ['listChatConversations'] });
         void refreshOwnMastiBaseStatus(true);
         void refreshOwnFollowsRef.current();
+        void refetchBackendVideos();
         return;
       }
       if (evt.type === 'chat:message') {
@@ -5743,9 +5786,97 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     [isCreatorVerified, currentAuthUid, mastiBaseUserId, currentAuthEmail, showSuccessToast],
   );
 
+  const handleAdminToggleMonetization = useCallback(
+    async (target: any) => {
+      if (!target) return;
+      const targetIsMonetized = parseMastiBaseMonetizationFlag(target.monetization ?? target.monetizationEnabled ?? target.isMonetized ?? target) === true;
+      const nextMonetized = !targetIsMonetized;
+      const targetName = cleanDisplayName(target.name || target.username || target.userId || 'Creator');
+      const targetRawHandle = formatProfileHandle(target.userId || target.user || target.username || '');
+      const targetHandle = targetRawHandle.replace(/^@+/, '');
+      const targetId = String(target.mastiBaseUserId || target.id || target.userId || targetHandle).trim();
+      const targetEmail = target.email ? String(target.email).trim().toLowerCase() : undefined;
+      const targetAvatar = normalizeMastiAvatarUrl(target.profileImage || target.avatarUrl || target.avatar || '');
+
+      const targetAliases = Array.from(
+        new Set(
+          [
+            targetId,
+            targetHandle,
+            targetRawHandle,
+            target.userId,
+            target.user,
+            target.username,
+            target.id,
+            target.mastiBaseUserId,
+            targetEmail,
+            ...(Array.isArray(target.aliases) ? target.aliases : []),
+          ]
+            .map(normalizedIdentity)
+            .filter(Boolean),
+        ),
+      );
+
+      // 1. Sync to MastiBase Cloud
+      try {
+        await syncMastiBaseUser({
+          ...target,
+          userId: targetHandle,
+          username: targetHandle,
+          name: targetName,
+          email: targetEmail,
+          mastiBaseUserId: target.mastiBaseUserId || (targetId.startsWith('usr_') ? targetId : undefined),
+          monetizationEnabled: nextMonetized,
+          isMonetized: nextMonetized,
+        });
+      } catch (err) {
+        console.warn('[Admin Monetization] MastiBase sync error:', err);
+      }
+
+      // 2. Update on Express server directory & trigger server monetization
+      try {
+        await fetch('/api/admin/monetize-user', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            targetUserId: targetId,
+            targetAliases,
+            isMonetized: nextMonetized,
+            adminId: currentAuthUid || mastiBaseUserId,
+            adminEmail: currentAuthEmail,
+          }),
+        });
+      } catch (err) {
+        console.warn('[Admin Monetization] Server monetize-user error:', err);
+      }
+
+      // 3. If monetized, dispatch deliverMonetizationAwardNotice to user's inbox & chat
+      if (nextMonetized) {
+        try {
+          await deliverMonetizationAwardNotice({
+            recipientId: targetId,
+            recipientAliases: targetAliases,
+            recipientName: targetName,
+            recipientAvatar: targetAvatar,
+          });
+        } catch (err) {
+          console.warn('[Admin Monetization] Notice dispatch error:', err);
+        }
+        showSuccessToast(`${targetName} ka Monetization ON kar diya gaya hai aur inbox me badhaai sandesh bhej diya gaya hai! 💰🎉`);
+      } else {
+        showSuccessToast(`${targetName} ka Monetization OFF kar diya gaya.`);
+      }
+    },
+    [currentAuthUid, mastiBaseUserId, currentAuthEmail, showSuccessToast],
+  );
+
   currentIdentityRef.current = { userId, mastiBaseUserId };
 
   const refetchBackendVideos = useCallback(async (): Promise<{ isError: boolean; error?: any }> => {
+    if (inFlightFeedFetchRef.current) {
+      return inFlightFeedFetchRef.current;
+    }
+    const run = (async (): Promise<{ isError: boolean; error?: any }> => {
     try {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         feedConnectivityRef.current = 'offline';
@@ -5767,7 +5898,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         ? feedResult
         : (Array.isArray((feedResult as any)?.videos) ? (feedResult as any).videos : []);
       if (cameFromCache) {
-        if (fetchedVideos.length > 0) {
+        if (fetchedVideos.length > 0 && !liveFeedLoadedRef.current) {
           setBackendVideos(fetchedVideos);
         }
         const browserOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
@@ -5792,6 +5923,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         }
       }
       liveFeedLoadedRef.current = true;
+      liveFeedHasMoreRef.current = Boolean((feedResult as any)?.hasMore);
       setIsLiveFeedLoaded(true);
       setFeedLoadError(null);
       const selfKeys = new Set(
@@ -5827,6 +5959,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       feedConnectivityRef.current = 'online';
       setFeedConnectivity('online');
       setBackendVideos(fetchedVideos);
+      setLiveFeedSyncEpoch((n) => n + 1);
       setLiveLikeCounts((previous) => {
         const next = { ...previous };
         fetchedVideos.forEach((video) => {
@@ -5925,11 +6058,22 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       });
       void bookmarksPromise.then((resolvedBookmarks) => {
         if (!Array.isArray(resolvedBookmarks)) return;
-        setRemoteBookmarkVideos(resolvedBookmarks);
-        if (resolvedBookmarks.length === 0) return;
+        const fetchedIdSet = new Set(
+          fetchedVideos
+            .map((v) => String(v?.id || '').trim().replace(/^db-/, ''))
+            .filter(Boolean),
+        );
+        const filteredBookmarks = !liveFeedHasMoreRef.current
+          ? resolvedBookmarks.filter((v) => {
+              const cid = String(v?.id || '').trim().replace(/^db-/, '');
+              return cid && fetchedIdSet.has(cid);
+            })
+          : resolvedBookmarks;
+        setRemoteBookmarkVideos(filteredBookmarks);
+        if (filteredBookmarks.length === 0) return;
         setSavedVideos((previous) => {
           const next = { ...previous };
-          resolvedBookmarks.forEach((video) => {
+          filteredBookmarks.forEach((video) => {
             const rawId = String(video.id || '').trim();
             const clean = rawId.replace(/^db-/, '');
             if (rawId) next[rawId] = true;
@@ -5942,7 +6086,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         });
         setSaveCounts((previous) => {
           const next = { ...previous };
-          resolvedBookmarks.forEach((video) => {
+          filteredBookmarks.forEach((video) => {
             const count = mastiBaseCount(video.social?.saves);
             if (count !== undefined) next[String(video.id)] = count;
           });
@@ -5986,7 +6130,12 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         setFeedLoadError('Videos could not be loaded');
       }
       return { isError: true, error };
+    } finally {
+      inFlightFeedFetchRef.current = null;
     }
+    })();
+    inFlightFeedFetchRef.current = run;
+    return run;
   }, []);
 
   const finishInitialFeedLoading = useCallback(() => {
@@ -6143,8 +6292,14 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       setFeedConnectivity('offline');
     };
     const handleForegroundResume = () => {
-      if (typeof navigator !== 'undefined' && navigator.onLine) {
+      if (typeof navigator === 'undefined' || navigator.onLine !== false) {
         void probeFeedConnectivity();
+        void refetchBackendVideos();
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        handleForegroundResume();
       }
     };
     if (typeof window !== 'undefined') {
@@ -6152,16 +6307,21 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       window.addEventListener('offline', handleOffline);
       window.addEventListener('focus', handleForegroundResume);
     }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         handleForegroundResume();
       }
     });
 
-    // Auto-poll every 30 seconds so the live feed stays current.
+    // Fast live poll every 4 seconds while visible & online so MastiBase uploads/deletions reflect immediately.
     const pollInterval = setInterval(() => {
-      refetchBackendVideos();
-    }, 30000);
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void refetchBackendVideos();
+    }, 4000);
     // Connectivity checks should not compete with video playback on mobile
     // data. Run a lightweight reachability check every 15s (or 4s while offline
     // / waiting for initial feed so reconnection is nearly instant).
@@ -6183,6 +6343,9 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         window.removeEventListener('offline', handleOffline);
         window.removeEventListener('focus', handleForegroundResume);
       }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       appStateSub?.remove?.();
       clearInterval(pollInterval);
       clearInterval(connectivityInterval);
@@ -6192,6 +6355,12 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (isProfile) {
+      void refetchBackendVideos();
+    }
+  }, [isProfile, refetchBackendVideos]);
 
   const mapBackendVideo = useCallback((v: any) => {
     const backendVideoId = String(v.id ?? v.mediaId ?? v.videoId ?? '');
@@ -6606,6 +6775,12 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       const mappedWithLocalPreviews = mapped.map((video) => {
         const optimistic = optimisticByKey.get(canonicalVideoKey(video));
         if (!optimistic) return video;
+        if (
+          feedVideoEverReadyRef.current[optimistic.id] &&
+          !feedVideoEverReadyRef.current[video.id]
+        ) {
+          feedVideoEverReadyRef.current[video.id] = true;
+        }
         const optimisticHasAddedSong =
           optimistic.song && !isOwnOriginalSongPlaceholder(optimistic.song, optimistic.id);
         const videoHasAddedSong =
@@ -6652,6 +6827,8 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       // Keep only local account-owned items in addition to the current remote
       // response. This prevents deleted/old MastiBase videos from surviving
       // after the live feed returns a different list or an empty list.
+      const nowMs = Date.now();
+      const isAuthoritativeLiveFeed = liveFeedLoadedRef.current;
       const rest = prev.filter((v) => {
         if (isDeletedVideoRecord(v, deletedVideoIds)) return false;
         const title = String(v.title || '').trim().toLowerCase();
@@ -6668,6 +6845,12 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         }
         const cleanId = String(v.id || '').replace(/^db-/, '');
         if (mappedIds.has(cleanId)) return false;
+        if (isAuthoritativeLiveFeed) {
+          // Once the live MastiBase feed has responded, MastiBase is the
+          // single source of truth: only keep brand-new optimistic uploads
+          // still within their short post-upload indexing grace window.
+          return Number(v?.optimisticUploadExpiresAt || 0) > nowMs;
+        }
         const cleanMyHandle = normalizedIdentity(userId);
         const cleanVideoUser = normalizedIdentity(v.user || v.userId || v.username);
         return (
@@ -6677,9 +6860,14 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
           Boolean(cleanMyHandle && cleanVideoUser === cleanMyHandle)
         );
       });
-      return dedupeVideoItems([...mappedWithLocalPreviews, ...rest]);
+      const nextVideos = dedupeVideoItems([...mappedWithLocalPreviews, ...rest]);
+      if (nextVideos.length === 0) {
+        setCurrentVideoIndex(0);
+        setCurrentVideoItem(null);
+      }
+      return nextVideos;
     });
-  }, [backendVideos, deletedVideoIds, mapBackendVideo]);
+  }, [backendVideos, liveFeedSyncEpoch, deletedVideoIds, mapBackendVideo]);
 
   const [recordTime, setRecordTime] = useState('15s');
   const recordTimeRef = useRef('15s');
@@ -9151,6 +9339,7 @@ const forYouPlaybackVideos = useMemo(() => {
 useEffect(() => {
   if (!isFeedInitialLoading || !isLiveFeedLoaded) return;
   if (forYouPlaybackVideos.length === 0) {
+    finishInitialFeedLoading();
     return;
   }
   const activeFirst = forYouPlaybackVideos[currentVideoIndex] || forYouPlaybackVideos[0];
@@ -9922,10 +10111,17 @@ useEffect(() => {
     // Isse login ke turant baad bhi action sahi se chalega (state update hone se pehle bhi)
     if (isLoggedIn || !!appAuth.currentUser) {
       action();
-    } else {
-      pendingActionRef.current = action;
-      setShowLoginSheet(true);
+      return;
     }
+    void (async () => {
+      const resolvedUser = await waitForAuthReady(700);
+      if (resolvedUser?.uid || appAuth.currentUser?.uid) {
+        action();
+      } else {
+        pendingActionRef.current = action;
+        setShowLoginSheet(true);
+      }
+    })();
   }, [isLoggedIn]);
 
   // Auth state listener — sets isLoggedIn whenever the user changes
@@ -10020,6 +10216,18 @@ useEffect(() => {
       }
 
       const accountId = user.uid;
+      try {
+        localStorage.removeItem('@masti_just_logged_out');
+        localStorage.removeItem('@masti_explicit_logout');
+      } catch {}
+      setShowLoginSheet(false);
+      if (pendingActionRef.current) {
+        const queuedAction = pendingActionRef.current;
+        pendingActionRef.current = null;
+        setTimeout(() => {
+          queuedAction();
+        }, 0);
+      }
       const syncSavedQuality = getStoredMastiVideoQualitySync(accountId);
       setMastiVideoQuality(syncSavedQuality);
       const qualityStorageKey = getMastiVideoQualityStorageKey(accountId);
@@ -10439,7 +10647,7 @@ useEffect(() => {
         const restoredVideosList = Array.isArray(rawRestoredVideos)
           ? rawRestoredVideos.filter((v: any) => v && !isDeletedVideoRecord(v, mergedDeletedOnLogin))
           : [];
-        if (restoredVideosList.length > 0) {
+        if (restoredVideosList.length > 0 && !liveFeedLoadedRef.current) {
           setVideos((prev) => dedupeVideoItems([...prev, ...restoredVideosList]));
         }
         setBackendVideos((prev) => (Array.isArray(prev) && prev.length > 0 ? [...prev] : prev));
@@ -10621,16 +10829,43 @@ useEffect(() => {
                   } catch {}
                 }
 
+                const remoteMonetized =
+                  parseMastiBaseMonetizationFlag(remoteProfile) === true ||
+                  parseMastiBaseMonetizationFlag(remoteProfile?.monetization) === true;
+                if (remoteMonetized && !isMasterAdmin) {
+                  const primaryOwnId = accountId || resolvedRemoteId || effectiveHandle;
+                  const monetizedNotifiedKey = `@masti_monetized_notified_${primaryOwnId}`;
+                  try {
+                    if (!localStorage.getItem(monetizedNotifiedKey)) {
+                      localStorage.setItem(monetizedNotifiedKey, 'true');
+                      void deliverMonetizationAwardNotice({
+                        recipientId: primaryOwnId,
+                        recipientAliases: bootVerifiedKeys,
+                        recipientName: remoteProfile.name || effectiveHandle,
+                        recipientAvatar: remoteAvatar || profileImage,
+                      }).then(() => {
+                        void chatConversationsRefetchRef.current?.();
+                      });
+                    }
+                  } catch {}
+                }
+
                 void saveProfileCoreRecord(accountId, {
                   isVerified: remoteVerified,
                   ...(resolvedRemoteId ? { mastiBaseUserId: resolvedRemoteId } : {}),
                 }).catch(() => {});
+                const isUserEditingOrSavingNow = Boolean(
+                  editProfileRef.current ||
+                    isSavingProfileRef.current ||
+                    Date.now() - lastLocalDpSaveAtRef.current < 15000,
+                );
+                const latestBootCheck = latestProfileFieldsRef.current;
                 const shouldTakeRemoteAvatar = isMasterAdmin
                   ? Boolean(
                       (isCustomMasterAdminAvatar(remoteAvatar) && !remoteDpUrl && !isCustomMasterAdminAvatar(candidateHydratedDp)) ||
                         (!candidateHydratedDp && !remoteDpUrl),
                     )
-                  : Boolean(!candidateHydratedDp && !remoteDpUrl && remoteAvatar);
+                  : Boolean(!isUserEditingOrSavingNow && !candidateHydratedDp && !remoteDpUrl && remoteAvatar);
                 if (shouldTakeRemoteAvatar) {
                   remoteDpUrl = isMasterAdmin
                     ? resolveMasterAdminAvatar(remoteAvatar, candidateHydratedDp, masterAdminBackup?.profileImage)
@@ -10642,12 +10877,15 @@ useEffect(() => {
                     localStorage.setItem(`@masti_profile_dp_${accountId}`, remoteDpUrl);
                   } catch {}
                 }
-                if (!isMasterAdmin) {
+                if (!isMasterAdmin && !isUserEditingOrSavingNow) {
                   const remoteHandle = formatProfileHandle(
                     remoteProfile.userId || remoteProfile.username || '',
                   );
+                  const liveHasRealHandle =
+                    Boolean(latestBootCheck.userId) && !isPlaceholderProfileHandle(latestBootCheck.userId);
                   if (
                     !effectiveHasRealHandle &&
+                    !liveHasRealHandle &&
                     remoteHandle &&
                     !isPlaceholderProfileHandle(remoteHandle)
                   ) {
@@ -10657,12 +10895,17 @@ useEffect(() => {
                     editProfileOriginalUserIdRef.current = remoteHandle;
                   }
                   const remoteCleanName = cleanDisplayName(remoteProfile.name, '');
-                  if ((!effectiveName || effectiveName === 'New User' || effectiveName === 'Masti Creator') && remoteCleanName) {
+                  const liveCleanName = cleanDisplayName(latestBootCheck.name, '');
+                  if (
+                    (!effectiveName || effectiveName === 'New User' || effectiveName === 'Masti Creator') &&
+                    (!liveCleanName || liveCleanName === 'New User' || liveCleanName === 'Masti Creator') &&
+                    remoteCleanName
+                  ) {
                     effectiveName = remoteCleanName;
                     setName(remoteCleanName);
                   }
                 }
-                if (!effectiveBio && remoteProfile.bio) {
+                if (!isUserEditingOrSavingNow && !effectiveBio && !String(latestBootCheck.bio || '').trim() && remoteProfile.bio) {
                   effectiveBio = String(remoteProfile.bio).trim();
                   setBio(effectiveBio);
                 }
@@ -10779,20 +11022,53 @@ useEffect(() => {
                 }).catch(() => {});
               }
 
+              if (editProfileRef.current || isSavingProfileRef.current) {
+                return;
+              }
+              const liveFieldsAtSync = latestProfileFieldsRef.current;
+              const finalBootHandle = isMasterAdmin
+                ? MASTER_CREATOR_ADMIN_HANDLE
+                : !isPlaceholderProfileHandle(liveFieldsAtSync.userId)
+                  ? formatProfileHandle(liveFieldsAtSync.userId)
+                  : effectiveHandle;
+              const finalBootHasRealHandle =
+                Boolean(finalBootHandle) && !isPlaceholderProfileHandle(finalBootHandle);
+              const finalBootName = isMasterAdmin
+                ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+                : cleanDisplayName(liveFieldsAtSync.name || effectiveName);
+              const finalBootBio = isMasterAdmin
+                ? effectiveBio
+                : (String(liveFieldsAtSync.bio || '').trim() || effectiveBio);
+              const finalBootSocial = {
+                instagram: String(liveFieldsAtSync.instagram || '').trim() || effectiveSocial.instagram,
+                youtube: String(liveFieldsAtSync.youtube || '').trim() || effectiveSocial.youtube,
+                facebook: String(liveFieldsAtSync.facebook || '').trim() || effectiveSocial.facebook,
+                website: '',
+                whatsapp: '',
+              };
+              const liveDpAtSync = normalizeMastiAvatarUrl(profileImageRef.current || '');
+              const finalBootDpUrl =
+                remoteDpUrl ||
+                (liveDpAtSync && /^https?:\/\//i.test(liveDpAtSync) ? liveDpAtSync : '');
+
               const syncedOnBoot =
-                effectiveHasRealHandle || candidateHydratedDp || remoteDpUrl
+                finalBootHasRealHandle || candidateHydratedDp || finalBootDpUrl
                   ? await syncMastiBaseUser({
                       email: effectiveSyncEmail,
                       firebaseUid: accountId,
                       mastiBaseUserId:
-                        (isMasterAdmin ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : remoteProfile?.mastiBaseUserId || persistedMastiBaseUserId) || undefined,
-                      name: effectiveName,
-                      userName: effectiveHandle,
-                      username: effectiveHandle.replace(/^@+/, ''),
-                      userId: effectiveHandle,
-                      avatarUrl: (remoteDpUrl && /^https?:\/\//i.test(remoteDpUrl)) ? remoteDpUrl : undefined,
-                      bio: effectiveBio,
-                      socialLinks: effectiveSocial,
+                        (isMasterAdmin
+                          ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
+                          : remoteProfile?.mastiBaseUserId ||
+                            liveFieldsAtSync.mastiBaseUserId ||
+                            persistedMastiBaseUserId) || undefined,
+                      name: finalBootName,
+                      userName: finalBootHandle,
+                      username: finalBootHandle.replace(/^@+/, ''),
+                      userId: finalBootHandle,
+                      avatarUrl: (finalBootDpUrl && /^https?:\/\//i.test(finalBootDpUrl)) ? finalBootDpUrl : undefined,
+                      bio: finalBootBio,
+                      socialLinks: finalBootSocial,
                     })
                   : remoteProfile;
               if (
@@ -10809,21 +11085,21 @@ useEffect(() => {
                 setIsVerified(true);
                 void saveProfileCoreRecord(accountId, { isVerified: true }).catch(() => {});
               }
-              if (remoteDpUrl && appAuth.currentUser?.uid === accountId) {
+              if (finalBootDpUrl && appAuth.currentUser?.uid === accountId) {
                 setVideos((previous) => previous.map((video) => (
                   video.accountId === accountId ||
                   video.accountId === effectiveSyncEmail ||
                   (syncedOnBoot?.mastiBaseUserId && String(video.backendUserId) === String(syncedOnBoot.mastiBaseUserId)) ||
-                  normalizedIdentity(video.userId) === normalizedIdentity(effectiveHandle) ||
-                  normalizedIdentity(video.user) === normalizedIdentity(effectiveHandle) ||
+                  normalizedIdentity(video.userId) === normalizedIdentity(finalBootHandle) ||
+                  normalizedIdentity(video.user) === normalizedIdentity(finalBootHandle) ||
                   (isMasterAdmin && isMasterCreatorAdminRecord(video))
                     ? {
                         ...video,
-                        profileImage: remoteDpUrl,
-                        avatarUrl: remoteDpUrl,
-                        name: effectiveName,
-                        user: effectiveHandle,
-                        userId: effectiveHandle,
+                        profileImage: finalBootDpUrl,
+                        avatarUrl: finalBootDpUrl,
+                        name: finalBootName,
+                        user: finalBootHandle,
+                        userId: finalBootHandle,
                         ...(isMasterAdmin ? { isVerified: true, backendUserId: MASTER_CREATOR_ADMIN_MASTIBASE_ID } : {}),
                       }
                     : video
@@ -10836,6 +11112,16 @@ useEffect(() => {
         }
       }
     });
+    const onIdentitySynced = (evt: any) => {
+      const detail = evt?.detail;
+      if (!detail?.uid || detail.uid !== appAuth.currentUser?.uid) return;
+      if (detail.mastiBaseUserId) {
+        setMastiBaseUserId((prev) => prev || String(detail.mastiBaseUserId));
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('masti-identity-synced', onIdentitySynced);
+    }
     // Complete the mobile Google account-picker redirect after the auth
     // listener is attached. Closing the sheet here is important because the
     // redirect flow cannot call LoginBottomSheet's popup callback.
@@ -10862,7 +11148,12 @@ useEffect(() => {
       }
     });
 
-    return () => unsub();
+    return () => {
+      unsub();
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('masti-identity-synced', onIdentitySynced);
+      }
+    };
   }, []);
 
   // ── Live follows listeners ──────────────────────────────────────────────
@@ -14455,6 +14746,7 @@ useEffect(() => {
         `${accountId}@masti.in`;
 
       setIsSavingProfile(true);
+      lastLocalDpSaveAtRef.current = Date.now();
       const retryAvatar = profileImageUploadUri || profileImage;
       if (retryAvatar) {
         profilePhotoSyncRetryRef.current = `${accountId}:${retryAvatar}`;
@@ -14483,8 +14775,11 @@ useEffect(() => {
           normalizedIdentity(savedHandle) !== normalizedIdentity(originalHandleBeforeEdit));
       if (usernameNeedsClaim && !isPlaceholderProfileHandle(savedHandle)) {
         try {
-          const existingProfile = await lookupMastiBaseUser(savedHandle);
-          if (existingProfile) {
+          const existingProfile: any = await Promise.race([
+            lookupMastiBaseUser(savedHandle),
+            new Promise((resolve) => setTimeout(() => resolve(null), 1000)),
+          ]);
+          if (existingProfile && !existingProfile.lookupFailed) {
             const ownerEmail = String(existingProfile.email ?? '').trim().toLowerCase();
             const ownerMastiBaseId = String(existingProfile.mastiBaseUserId || '').trim();
             const knownOtherAccount = ownerEmail
@@ -14501,9 +14796,6 @@ useEffect(() => {
             }
           }
         } catch (error: any) {
-          // The old username-claim route is not part of the live MastiBase
-          // API. A lookup is best-effort; social/user/sync remains the durable
-          // owner-scoped profile write.
           console.warn('[Profile] Username availability lookup failed:', error);
         }
       }
@@ -14770,38 +15062,7 @@ useEffect(() => {
           whatsapp: '',
         },
       });
-      let synced = writeSynced;
-      let profileReadBackSucceeded = false;
-      let readBackAvatarUrl = '';
-      let readBackVerified = false;
-      try {
-        const readBack = await resolveOwnMastiBaseProfile({
-          mastiBaseUserId: writeSynced?.mastiBaseUserId || writeSynced?.id || mastiBaseUserId || undefined,
-          email,
-          firebaseUid: accountId,
-          userId: savedHandle,
-        });
-        if (readBack && !readBack.lookupFailed) {
-          profileReadBackSucceeded = true;
-          readBackVerified = parseMastiBaseVerifiedFlag(readBack.isVerified);
-          readBackAvatarUrl = normalizeMastiAvatarUrl(
-            readBack.avatarUrl || readBack.profileImage || '',
-          );
-          const readBackValues = Object.fromEntries(
-            Object.entries(readBack).filter(([, value]) =>
-              value !== undefined && value !== null && value !== '',
-            ),
-          );
-          const writeSyncedValues = Object.fromEntries(
-            Object.entries(writeSynced).filter(([, value]) =>
-              value !== undefined && value !== null && value !== '',
-            ),
-          );
-          synced = { ...readBackValues, ...writeSyncedValues };
-        }
-      } catch (error) {
-        console.warn('[Profile] MastiBase read-back failed after save:', error);
-      }
+      const synced = writeSynced || {};
 
       const syncedName = isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : savedName;
       const syncedHandle = isMasterAdmin ? MASTER_CREATOR_ADMIN_HANDLE : savedHandle;
@@ -14813,10 +15074,7 @@ useEffect(() => {
         ? MASTER_CREATOR_ADMIN_MASTIBASE_ID
         : synced.mastiBaseUserId || synced.id || mastiBaseUserId;
       const returnedAvatarUrl = normalizeMastiAvatarUrl(
-        readBackAvatarUrl ||
-          synced.avatarUrl ||
-          synced.profileImage ||
-          '',
+        synced.avatarUrl || synced.profileImage || '',
       );
       const permAdminAfterSave = isMasterAdmin ? readMasterAdminPermanentProfile() : null;
       const isRobot = (u: any) => !u || typeof u !== 'string' || /dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(u);
@@ -14855,11 +15113,16 @@ useEffect(() => {
             localStorage.setItem('@masti_current_user', JSON.stringify(parsedCur));
           }
         }
+        updatePersistedSessionProfile({
+          uid: accountId,
+          displayName: syncedName,
+          ...(appAvatar && /^https?:\/\//i.test(appAvatar) ? { photoURL: appAvatar } : {}),
+        });
       } catch {}
       const avatarSyncConfirmed = Boolean(
         appAvatar &&
         /^https?:\/\//i.test(appAvatar) &&
-        ((profileReadBackSucceeded && readBackAvatarUrl === normalizeMastiAvatarUrl(appAvatar)) ||
+        (writeSynced?.success !== false ||
           normalizeMastiAvatarUrl(writeSynced?.avatarUrl || '') === normalizeMastiAvatarUrl(appAvatar)),
       );
       const nextProfileImageSyncPending = avatarUploadError
@@ -14892,10 +15155,8 @@ useEffect(() => {
       setFacebook(syncedFacebook);
       const resolvedVerified = isMasterAdmin
         ? true
-        : profileReadBackSucceeded
-          ? (readBackVerified || parseMastiBaseVerifiedFlag(writeSynced?.isVerified))
-          : (parseMastiBaseVerifiedFlag(writeSynced?.isVerified) || isVerified === true);
-      if (isMasterAdmin || profileReadBackSucceeded) {
+        : (parseMastiBaseVerifiedFlag(writeSynced?.isVerified) || isVerified === true);
+      if (isMasterAdmin || writeSynced?.success) {
         ownVerificationFetchedRef.current = true;
       }
       setMastiBaseUserId(syncedMastiBaseUserId);
@@ -14983,7 +15244,7 @@ useEffect(() => {
           ].filter(Boolean) as string[],
         ),
       );
-      await migrateFollowOwnerIdentity(db, {
+      void migrateFollowOwnerIdentity(db, {
         oldIdentities: oldOwnerIdentities,
         uid: accountId,
         email,
@@ -14991,7 +15252,7 @@ useEffect(() => {
         newHandle: syncedHandle,
         newName: syncedName,
         newAvatar: appAvatar,
-      });
+      }).catch(() => {});
       knownHandlesRef.current = nextPreviousHandles;
       setPreviousHandles(nextPreviousHandles);
       editProfileOriginalUserIdRef.current = syncedHandle;
@@ -15031,6 +15292,7 @@ useEffect(() => {
         console.warn('[Profile] MastiBash profile photo upload failed:', avatarUploadError);
       }
       setEditProfile(false);
+      showSuccessToast('Profile saved!');
     } catch (error: any) {
       if (deviceProfileSaved) {
         console.warn('[Profile] MastiBase sync failed after local save:', error);
@@ -15813,6 +16075,7 @@ useEffect(() => {
         ...pendingVideoRef.current,
         accountId: capturedAccountId,
         id: `db-${savedVideo.id}`,
+        optimisticUploadExpiresAt: Date.now() + 20000,
         url: result.secure_url,
         adaptiveStreamUrl: result.adaptiveStreamUrl,
         qualityUrls: result.qualityUrls,
@@ -19304,6 +19567,7 @@ useEffect(() => {
                            ref={timelineScrollRef}
                            horizontal
                            scrollEnabled={timelineScrollEnabled}
+                           pointerEvents={timelineScrollEnabled ? 'auto' : 'none'}
                            style={{ flex: 1 }}
                            showsHorizontalScrollIndicator={false}
                            scrollEventThrottle={16}
@@ -30155,7 +30419,13 @@ setShowCamera(true);
                     'blue_tick',
                     'badge',
                   ].includes(activityType);
-                  const isMessageActivity = isVerificationActivity || [
+                  const isMonetizationActivity = [
+                    'monetization',
+                    'monetize',
+                    'monetized',
+                    'earning',
+                  ].includes(activityType);
+                  const isMessageActivity = isVerificationActivity || isMonetizationActivity || [
                     'message',
                     'admin_message',
                     'support_chat_message',
@@ -30203,7 +30473,7 @@ setShowCamera(true);
                       }
                     : { userId: activity.userId, profilePic: activity.profilePic, user: activity.userId };
                   const openActivityProfile = () => {
-                    if (isVerificationActivity) {
+                    if (isVerificationActivity || isMonetizationActivity) {
                       const officialAdminUser: ChatListItem = {
                         id: MASTER_CREATOR_ADMIN_MASTIBASE_ID,
                         userId: MASTER_CREATOR_ADMIN_USERNAME,
@@ -30319,11 +30589,11 @@ setShowCamera(true);
                         )}
                         <View style={{
                           position: 'absolute', bottom: -2, right: -2, width: 22, height: 22, borderRadius: 11,
-                            backgroundColor: activity.type === 'like' ? '#FE2C55' : activity.type === 'comment' ? '#0095f6' : activity.type === 'share' ? '#25D366' : activity.type === 'save' ? '#f59e0b' : isVerificationActivity ? '#0095f6' : isMessageActivity ? '#f4511e' : '#8b5cf6',
+                            backgroundColor: activity.type === 'like' ? '#FE2C55' : activity.type === 'comment' ? '#0095f6' : activity.type === 'share' ? '#25D366' : activity.type === 'save' ? '#f59e0b' : isVerificationActivity ? '#0095f6' : isMonetizationActivity ? '#10b981' : isMessageActivity ? '#f4511e' : '#8b5cf6',
                           alignItems: 'center', justifyContent: 'center', borderWidth: 1.5, borderColor: '#000'
                         }}>
                           <Ionicons
-                             name={activity.type === 'like' ? 'heart' : activity.type === 'comment' ? 'chatbubble' : activity.type === 'share' ? 'share-social' : activity.type === 'save' ? 'bookmark' : isVerificationActivity ? 'checkmark-circle' : isMessageActivity ? 'chatbubble-ellipses' : 'person-add'}
+                             name={activity.type === 'like' ? 'heart' : activity.type === 'comment' ? 'chatbubble' : activity.type === 'share' ? 'share-social' : activity.type === 'save' ? 'bookmark' : isVerificationActivity ? 'checkmark-circle' : isMonetizationActivity ? 'cash' : isMessageActivity ? 'chatbubble-ellipses' : 'person-add'}
                             size={11} color="#fff"
                           />
                         </View>
@@ -30364,6 +30634,15 @@ setShowCamera(true);
                               </Text>
                               <Text style={{ color: '#fff', fontSize: 13, marginTop: 2, lineHeight: 18 }}>
                                 {activity.message || 'Badhaai ho! Aapka account Masti Video Official dwara verify ho gaya hai aur aapko Blue Tick (Verified Badge) mil gaya hai. 🎉'}
+                              </Text>
+                            </TouchableOpacity>
+                          ) : isMonetizationActivity ? (
+                            <TouchableOpacity activeOpacity={0.8} onPress={openActivityProfile} style={{ marginTop: 2 }}>
+                              <Text style={{ color: '#10b981', fontSize: 13, fontWeight: '700' }}>
+                                {activity.title || 'Monetization Enabled (Earning Active)'}
+                              </Text>
+                              <Text style={{ color: '#fff', fontSize: 13, marginTop: 2, lineHeight: 18 }}>
+                                {activity.message || 'Badhaai ho! Aapka account Masti Video Official dwara successfully monetize ho gaya hai. Ab aap views aur creator rewards se paise kama sakte hain! 💰🎉'}
                               </Text>
                             </TouchableOpacity>
                           ) : (
@@ -30407,6 +30686,13 @@ setShowCamera(true);
                     ) : isVerificationActivity ? (
                       <TouchableOpacity activeOpacity={0.8} onPress={openActivityProfile} style={{ alignItems: 'flex-end', marginLeft: 10 }}>
                         <Ionicons name="shield-checkmark" size={20} color="#0095f6" />
+                        {Boolean(activity.time) && (
+                          <Text style={{ color: '#666', fontSize: 11, marginTop: 4 }}>{activity.time}</Text>
+                        )}
+                      </TouchableOpacity>
+                    ) : isMonetizationActivity ? (
+                      <TouchableOpacity activeOpacity={0.8} onPress={openActivityProfile} style={{ alignItems: 'flex-end', marginLeft: 10 }}>
+                        <Ionicons name="cash" size={20} color="#10b981" />
                         {Boolean(activity.time) && (
                           <Text style={{ color: '#666', fontSize: 11, marginTop: 4 }}>{activity.time}</Text>
                         )}
@@ -31166,57 +31452,109 @@ setShowCamera(true);
                   mastiBaseUserId,
                 );
                 const isTargetVerified = isCreatorVerified(displayUser);
+                const isTargetMonetized = parseMastiBaseMonetizationFlag(displayUser?.monetization ?? displayUser?.monetizationEnabled ?? displayUser?.isMonetized ?? displayUser) === true;
                 if (!isViewerMasterAdmin || isMasterCreatorAdminRecord(displayUser)) return null;
 
                 return (
-                  <TouchableOpacity
-                    onPress={() => {
-                      setShowProfileOptionsMenu(false);
-                      setTimeout(() => {
-                        void handleAdminToggleVerification(displayUser);
-                      }, 200);
-                    }}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      paddingHorizontal: 20,
-                      paddingVertical: 16,
-                      borderBottomWidth: 0.5,
-                      borderBottomColor: '#2c2c2e',
-                    }}
-                    activeOpacity={0.7}
-                  >
-                    <View style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: 18,
-                      backgroundColor: isTargetVerified ? '#3a1c1c' : '#0c2d48',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      marginRight: 14,
-                    }}>
-                      <Ionicons
-                        name={isTargetVerified ? 'close-circle-outline' : 'checkmark-circle'}
-                        size={20}
-                        color={isTargetVerified ? '#ff6b6b' : '#0095f6'}
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={{
-                        color: isTargetVerified ? '#ff6b6b' : '#0095f6',
-                        fontSize: 16,
-                        fontWeight: '700',
+                  <>
+                    <TouchableOpacity
+                      onPress={() => {
+                        setShowProfileOptionsMenu(false);
+                        setTimeout(() => {
+                          void handleAdminToggleVerification(displayUser);
+                        }, 200);
+                      }}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        paddingHorizontal: 20,
+                        paddingVertical: 16,
+                        borderBottomWidth: 0.5,
+                        borderBottomColor: '#2c2c2e',
+                      }}
+                      activeOpacity={0.7}
+                    >
+                      <View style={{
+                        width: 36,
+                        height: 36,
+                        borderRadius: 18,
+                        backgroundColor: isTargetVerified ? '#3a1c1c' : '#0c2d48',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        marginRight: 14,
                       }}>
-                        {isTargetVerified ? 'Remove Blue Tick' : 'Give Blue Tick (Verify User)'}
-                      </Text>
-                      <Text style={{ color: '#8e8e93', fontSize: 12, marginTop: 2 }}>
-                        {isTargetVerified
-                          ? 'User ka verified badge hata dein'
-                          : 'User ko Blue Tick den aur inbox me badhaai sandesh bhejein'}
-                      </Text>
-                    </View>
-                    <Ionicons name="chevron-forward" size={18} color="#48484a" />
-                  </TouchableOpacity>
+                        <Ionicons
+                          name={isTargetVerified ? 'close-circle-outline' : 'checkmark-circle'}
+                          size={20}
+                          color={isTargetVerified ? '#ff6b6b' : '#0095f6'}
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{
+                          color: isTargetVerified ? '#ff6b6b' : '#0095f6',
+                          fontSize: 16,
+                          fontWeight: '700',
+                        }}>
+                          {isTargetVerified ? 'Remove Blue Tick' : 'Give Blue Tick (Verify User)'}
+                        </Text>
+                        <Text style={{ color: '#8e8e93', fontSize: 12, marginTop: 2 }}>
+                          {isTargetVerified
+                            ? 'User ka verified badge hata dein'
+                            : 'User ko Blue Tick den aur inbox me badhaai sandesh bhejein'}
+                        </Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={18} color="#48484a" />
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      onPress={() => {
+                        setShowProfileOptionsMenu(false);
+                        setTimeout(() => {
+                          void handleAdminToggleMonetization(displayUser);
+                        }, 200);
+                      }}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        paddingHorizontal: 20,
+                        paddingVertical: 16,
+                        borderBottomWidth: 0.5,
+                        borderBottomColor: '#2c2c2e',
+                      }}
+                      activeOpacity={0.7}
+                    >
+                      <View style={{
+                        width: 36,
+                        height: 36,
+                        borderRadius: 18,
+                        backgroundColor: isTargetMonetized ? '#3a1c1c' : '#063826',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        marginRight: 14,
+                      }}>
+                        <Ionicons
+                          name={isTargetMonetized ? 'close-circle-outline' : 'cash'}
+                          size={20}
+                          color={isTargetMonetized ? '#ff6b6b' : '#10b981'}
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={{
+                          color: isTargetMonetized ? '#ff6b6b' : '#10b981',
+                          fontSize: 16,
+                          fontWeight: '700',
+                        }}>
+                          {isTargetMonetized ? 'Disable Monetization' : 'Enable Monetization'}
+                        </Text>
+                        <Text style={{ color: '#8e8e93', fontSize: 12, marginTop: 2 }}>
+                          {isTargetMonetized
+                            ? 'User ka monetization band karein'
+                            : 'User ka monetization ON karein aur inbox me badhaai sandesh bhejein'}
+                        </Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={18} color="#48484a" />
+                    </TouchableOpacity>
+                  </>
                 );
               })()}
 
@@ -31921,8 +32259,10 @@ setShowCamera(true);
     feedConnectivity !== 'offline' &&
     (typeof navigator === 'undefined' || navigator.onLine !== false) &&
     (!isLiveFeedLoaded ||
-      forYouPlaybackVideos.length === 0 ||
-      (isFeedInitialLoading && activeFeedVideoState !== 'ready' && activeFeedVideoState !== 'error'));
+      (forYouPlaybackVideos.length > 0 &&
+        isFeedInitialLoading &&
+        activeFeedVideoState !== 'ready' &&
+        activeFeedVideoState !== 'error'));
   const showFeedProgress =
     !showFeedLoadingPlaceholder &&
     !activeFeedItem?.isSponsoredAd &&
@@ -32289,6 +32629,32 @@ setShowCamera(true);
                           >
                             <Text style={{ color: '#fff', fontSize: 14, fontWeight: '700' }}>Go to For You</Text>
                           </TouchableOpacity>
+                        </View>
+                      ) : !tabPage.isFollowingTab && isLiveFeedLoaded && !homePTR.refreshing && feedConnectivity !== 'offline' ? (
+                        <View style={{ width, height, backgroundColor: '#000', justifyContent: 'center', alignItems: 'center', paddingHorizontal: 32 }}>
+                          <Ionicons name="film-outline" size={56} color="#666" />
+                          <Text style={{ color: '#fff', fontSize: 18, fontWeight: '700', marginTop: 14, textAlign: 'center' }}>
+                            Abhi koi video nahi hai
+                          </Text>
+                          <Text style={{ color: '#8a8a8a', fontSize: 13, marginTop: 6, textAlign: 'center', lineHeight: 19 }}>
+                            MastiBase se naya video upload hone par yahan turant dikhai dega.
+                          </Text>
+                          <View style={{ flexDirection: 'row', gap: 12, marginTop: 22 }}>
+                            <TouchableOpacity
+                              onPress={() => { void refetchBackendVideos(); }}
+                              style={{ backgroundColor: '#262626', paddingHorizontal: 20, paddingVertical: 10, borderRadius: 8 }}
+                              activeOpacity={0.85}
+                            >
+                              <Text style={{ color: '#fff', fontSize: 14, fontWeight: '700' }}>Refresh</Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              onPress={() => requireAuth(() => openCameraWithPermissions())}
+                              style={{ backgroundColor: '#FE2C55', paddingHorizontal: 20, paddingVertical: 10, borderRadius: 8 }}
+                              activeOpacity={0.85}
+                            >
+                              <Text style={{ color: '#fff', fontSize: 14, fontWeight: '700' }}>Upload Video</Text>
+                            </TouchableOpacity>
+                          </View>
                         </View>
                       ) : null
                     }
