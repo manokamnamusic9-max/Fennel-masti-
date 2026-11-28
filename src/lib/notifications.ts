@@ -548,7 +548,7 @@ export const createIsolatedNotification = async (params: {
     return null;
   }
 
-  // 2. Prevent duplicate notifications permanently (even across read/unlike/re-like cycles)
+  // 2. Prevent duplicate notifications locally for non-follow actions (server enforces authoritative dedupe & re-follow)
   const candidateNotification = {
     type,
     recipientId: cleanRecipient || allRecipientAliases[0],
@@ -560,32 +560,34 @@ export const createIsolatedNotification = async (params: {
     videoId: videoId ? String(videoId) : '',
     comment,
   };
-  try {
-    const existingSnap = await getDocs(collection(db, NOTIFICATIONS_COLLECTION));
-    const isDbDuplicate = existingSnap.docs.some((d: any) =>
-      notificationsMatchSemantically(d.data(), candidateNotification, { matchRecipient: true }),
-    );
-    if (isDbDuplicate) {
-      return null;
-    }
+  if (String(type).toLowerCase() !== 'follow') {
+    try {
+      const existingSnap = await getDocs(collection(db, NOTIFICATIONS_COLLECTION));
+      const isDbDuplicate = existingSnap.docs.some((d: any) =>
+        notificationsMatchSemantically(d.data(), candidateNotification, { matchRecipient: true }),
+      );
+      if (isDbDuplicate) {
+        return null;
+      }
 
-    if (typeof localStorage !== 'undefined') {
-      for (const alias of allRecipientAliases) {
-        const raw = localStorage.getItem(`@masti_notifs_${alias}`);
-        if (!raw) continue;
-        const cached = JSON.parse(raw);
-        if (
-          Array.isArray(cached) &&
-          cached.some((item: any) =>
-            notificationsMatchSemantically(item, candidateNotification, { matchRecipient: true }),
-          )
-        ) {
-          return null;
+      if (typeof localStorage !== 'undefined') {
+        for (const alias of allRecipientAliases) {
+          const raw = localStorage.getItem(`@masti_notifs_${alias}`);
+          if (!raw) continue;
+          const cached = JSON.parse(raw);
+          if (
+            Array.isArray(cached) &&
+            cached.some((item: any) =>
+              notificationsMatchSemantically(item, candidateNotification, { matchRecipient: true }),
+            )
+          ) {
+            return null;
+          }
         }
       }
+    } catch (err) {
+      console.warn('[Notification] Duplicate check error, proceeding safely:', err);
     }
-  } catch (err) {
-    console.warn('[Notification] Duplicate check error, proceeding safely:', err);
   }
 
   // 3. Compose notification
@@ -819,13 +821,14 @@ export const fetchUserNotifications = async (
     });
   };
 
-  const serverPromise = (async () => {
+  const fetchServerNotifsForAliases = async (aliasesList: string[]) => {
+    if (aliasesList.length === 0) return;
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId = controller ? setTimeout(() => controller.abort(), 3500) : null;
     try {
       const apiBase = resolveNotificationApiBase();
       const res = await fetch(
-        `${apiBase}/api/notifications?aliases=${encodeURIComponent(normUserAliases.join(','))}`,
+        `${apiBase}/api/notifications?aliases=${encodeURIComponent(aliasesList.join(','))}`,
         controller ? { signal: controller.signal } : undefined,
       );
       if (res.ok && isJsonResponse(res)) {
@@ -839,7 +842,9 @@ export const fetchUserNotifications = async (
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
     }
-  })();
+  };
+
+  const serverPromise = fetchServerNotifsForAliases(normUserAliases);
 
   const mastiBasePromise = (async () => {
     const resolvedExpanded = hasCachedUsrId
@@ -849,8 +854,14 @@ export const fetchUserNotifications = async (
           ...cachedExpanded,
         ]).catch(() => cachedExpanded);
     const updated = buildAliases(resolvedExpanded);
+    const discoveredNewAliases = updated.normList.filter((a) => !normUserSet.has(a));
     normUserAliases = updated.normList;
     normUserSet = new Set(normUserAliases);
+
+    const serverFollowUpPromise =
+      discoveredNewAliases.length > 0
+        ? fetchServerNotifsForAliases(normUserAliases)
+        : Promise.resolve();
 
     const remoteCandidates = updated.rawList
       .filter((a) => !/^user_[a-z0-9]{6,}$/i.test(a) || a.startsWith('usr_'))
@@ -861,14 +872,15 @@ export const fetchUserNotifications = async (
       })
       .slice(0, 3);
 
-    await Promise.allSettled(
-      remoteCandidates.map(async (alias) => {
+    await Promise.allSettled([
+      serverFollowUpPromise,
+      ...remoteCandidates.map(async (alias) => {
         try {
           const remoteNotifs = await getMastiBaseNotifications(alias);
           remoteNotifs.forEach((n: any) => upsertIfForMe(n));
         } catch {}
       }),
-    );
+    ]);
   })();
 
   const localDbPromise = (async () => {

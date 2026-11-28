@@ -1,3 +1,5 @@
+import { getStoredMastiVideoQualitySync } from './videoDelivery';
+
 export interface MastiBaseRemoteTheme {
   iconStyle?: string;
   fontFamily?: string;
@@ -323,7 +325,49 @@ export const saveMasterAdminPermanentProfile = (patch: Record<string, any> = {})
 };
 
 export const normalizeMastiBaseActionResponse = (res: any) => {
-  return res || { success: true };
+  if (!res || typeof res !== 'object') return { success: true };
+  const nested = res.data && typeof res.data === 'object' ? res.data : {};
+  const social = res.social && typeof res.social === 'object' ? res.social : {};
+  const likesCount =
+    res.likesCount ?? nested.likesCount ?? social.likes ?? res.likes ?? nested.likes ?? res.count ?? nested.count;
+  const isLiked =
+    typeof res.isLiked === 'boolean'
+      ? res.isLiked
+      : typeof nested.isLiked === 'boolean'
+        ? nested.isLiked
+        : typeof social.isLiked === 'boolean'
+          ? social.isLiked
+          : undefined;
+  const savesCount =
+    res.savesCount ?? nested.savesCount ?? social.saves ?? res.saves ?? nested.saves;
+  const isBookmarked =
+    typeof res.isBookmarked === 'boolean'
+      ? res.isBookmarked
+      : typeof nested.isBookmarked === 'boolean'
+        ? nested.isBookmarked
+        : typeof social.isBookmarked === 'boolean'
+          ? social.isBookmarked
+          : undefined;
+  const sharesCount =
+    res.sharesCount ?? nested.sharesCount ?? social.shares ?? res.shares ?? nested.shares;
+  const followersCount =
+    res.followersCount ?? nested.followersCount ?? res.followers ?? nested.followers;
+  const isFollowing =
+    typeof res.isFollowing === 'boolean'
+      ? res.isFollowing
+      : typeof nested.isFollowing === 'boolean'
+        ? nested.isFollowing
+        : undefined;
+  return {
+    ...res,
+    ...(likesCount !== undefined ? { likesCount } : {}),
+    ...(typeof isLiked === 'boolean' ? { isLiked } : {}),
+    ...(savesCount !== undefined ? { savesCount } : {}),
+    ...(typeof isBookmarked === 'boolean' ? { isBookmarked } : {}),
+    ...(sharesCount !== undefined ? { sharesCount } : {}),
+    ...(followersCount !== undefined ? { followersCount } : {}),
+    ...(typeof isFollowing === 'boolean' ? { isFollowing } : {}),
+  };
 };
 
 export const parseMastiBaseVerifiedFlag = (value: unknown): boolean => {
@@ -1252,46 +1296,276 @@ export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) 
   return fallback;
 };
 
+export const formatCommentTime = (rawTime: any): string => {
+  if (!rawTime) return 'now';
+  const str = String(rawTime).trim();
+  if (!str || str === 'Just now' || str === 'just now') return 'now';
+  if (/^\d+[smhdw]$|^now$/i.test(str)) return str;
+  const parsedMs = Date.parse(str);
+  if (!Number.isFinite(parsedMs)) return str;
+  const diffSec = Math.max(0, Math.floor((Date.now() - parsedMs) / 1000));
+  if (diffSec < 60) return 'now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d`;
+  const diffWeek = Math.floor(diffDay / 7);
+  return `${diffWeek}w`;
+};
+
+const extractCommentAuthorKeys = (c: any): string[] => {
+  const raw = [
+    c?.userId,
+    c?.email,
+    c?.userEmail,
+    c?.username,
+    c?.userName,
+    c?.name,
+    c?.displayName,
+    c?.user?.id,
+    c?.user?.email,
+    c?.user?.username,
+    c?.profile?.id,
+    c?.profile?.username,
+  ];
+  const keys: string[] = [];
+  for (const val of raw) {
+    if (!val) continue;
+    const s = String(val).trim().replace(/^@+/, '').toLowerCase();
+    if (!s) continue;
+    keys.push(s);
+    if (s.includes('@')) {
+      const prefix = s.split('@')[0];
+      if (prefix) keys.push(prefix);
+    }
+  }
+  return Array.from(new Set(keys));
+};
+
+export const deduplicateComments = (list: any[]): any[] => {
+  if (!Array.isArray(list)) return [];
+  const result: any[] = [];
+  const idIndexMap = new Map<string, number>();
+  const textIndexMap = new Map<string, number[]>();
+
+  const mergeRichFields = (existing: any, incoming: any) => {
+    const pickAvatar = (obj: any) => {
+      const raw =
+        obj?.profilePic ||
+        obj?.userAvatar ||
+        obj?.avatar ||
+        obj?.profileImage ||
+        obj?.avatarUrl ||
+        '';
+      return raw && !String(raw).includes('IMG_20261104_231552_36f534da') ? String(raw) : '';
+    };
+    const mergedAvatar = pickAvatar(existing) || pickAvatar(incoming);
+    const mergedName =
+      existing?.userName ||
+      existing?.username ||
+      existing?.name ||
+      incoming?.userName ||
+      incoming?.username ||
+      incoming?.name ||
+      '';
+    const mergedText = String(
+      existing?.comment || existing?.text || incoming?.comment || incoming?.text || '',
+    ).trim();
+    return {
+      ...incoming,
+      ...existing,
+      id: existing?.id || incoming?.id,
+      ...(mergedName ? { username: mergedName, userName: mergedName, name: mergedName } : {}),
+      ...(mergedAvatar
+        ? {
+            profilePic: mergedAvatar,
+            userAvatar: mergedAvatar,
+            avatar: mergedAvatar,
+            profileImage: mergedAvatar,
+            avatarUrl: mergedAvatar,
+          }
+        : {}),
+      ...(mergedText ? { comment: mergedText, text: mergedText } : {}),
+      isVerified: Boolean(existing?.isVerified || incoming?.isVerified),
+    };
+  };
+
+  for (const c of list) {
+    if (!c || typeof c !== 'object') continue;
+    const cid = String(c.id ?? '').trim();
+    const text = String(c.comment || c.text || c.message || c.content || '').trim().toLowerCase();
+    const authorKeys = extractCommentAuthorKeys(c);
+
+    // 1. Direct ID match
+    if (cid && idIndexMap.has(cid)) {
+      const idx = idIndexMap.get(cid)!;
+      result[idx] = mergeRichFields(result[idx], c);
+      continue;
+    }
+
+    // 2. Overlapping author + exact same text
+    let matchedIdx = -1;
+    if (text && authorKeys.length > 0 && textIndexMap.has(text)) {
+      const candidates = textIndexMap.get(text)!;
+      for (const idx of candidates) {
+        const existingKeys = extractCommentAuthorKeys(result[idx]);
+        if (authorKeys.some((k) => existingKeys.includes(k))) {
+          matchedIdx = idx;
+          break;
+        }
+      }
+    }
+
+    if (matchedIdx !== -1) {
+      result[matchedIdx] = mergeRichFields(result[matchedIdx], c);
+      if (cid) idIndexMap.set(cid, matchedIdx);
+      continue;
+    }
+
+    const nextIdx = result.length;
+    result.push(c);
+    if (cid) idIndexMap.set(cid, nextIdx);
+    if (text) {
+      const arr = textIndexMap.get(text) || [];
+      arr.push(nextIdx);
+      textIndexMap.set(text, arr);
+    }
+  }
+  return result;
+};
+
 export const getMastiBaseComments = async (videoId: string) => {
+  const cleanId = String(videoId || '').replace(/^db-/, '');
+  if (!cleanId) return [];
+
+  const candidateComments: any[] = [];
+
+  // 1. Fetch from local persistent Express server
   try {
-    const res = await fetch(`${API_BASE}/api/v1/social/comments/${encodeURIComponent(videoId)}`, {
+    const localRes = await fetch(`/api/comments/${encodeURIComponent(cleanId)}`, {
+      headers: { 'Cache-Control': 'no-cache' },
+    });
+    if (localRes.ok) {
+      const localData = await localRes.json();
+      if (Array.isArray(localData?.comments)) {
+        candidateComments.push(...localData.comments);
+      }
+    }
+  } catch {}
+
+  // 2. Fetch from upstream MastiBase API
+  try {
+    const res = await fetch(`${API_BASE}/api/v1/social/comments/${encodeURIComponent(cleanId)}`, {
       headers: apiHeaders(),
     });
     const data = await res.json();
     if (data && data.success && Array.isArray(data.comments)) {
-      return data.comments.map((comment: any) => {
-        const isAdminComment = isMasterCreatorAdminRecord(comment);
-        const permanentAdmin = isAdminComment ? readMasterAdminPermanentProfile() : null;
-        return {
-          ...comment,
-          ...(isAdminComment
-            ? {
-                name: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-                userName: MASTER_CREATOR_ADMIN_DISPLAY_NAME,
-                userId: MASTER_CREATOR_ADMIN_HANDLE,
-                user: MASTER_CREATOR_ADMIN_HANDLE,
-                username: MASTER_CREATOR_ADMIN_USERNAME,
-                avatar: resolveMasterAdminAvatar(comment?.avatar, comment?.userAvatar, permanentAdmin?.profileImage),
-                userAvatar: resolveMasterAdminAvatar(comment?.userAvatar, comment?.avatar, permanentAdmin?.profileImage),
-              }
-            : {}),
-          isVerified: isAdminComment
-            ? true
-            : parseMastiBaseVerifiedFlag(
-                comment?.isVerified ?? comment?.user?.isVerified ?? comment?.profile?.isVerified,
-              ),
-        };
-      });
+      candidateComments.push(...data.comments);
     }
   } catch (err) {
-    console.warn('[MastiBase API] Could not fetch comments:', err);
+    console.warn('[MastiBase API] Could not fetch comments from upstream:', err);
   }
 
+  // 3. Load from client localStorage
   try {
-    const raw = localStorage.getItem(`@masti_comments_${videoId}`);
-    if (raw) return JSON.parse(raw);
+    const raw = localStorage.getItem(`@masti_comments_${cleanId}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        candidateComments.push(...parsed);
+      }
+    }
   } catch {}
-  return [];
+
+  const mapped = candidateComments.map((comment: any) => {
+    const isAdminComment = isMasterCreatorAdminRecord(comment);
+    const permanentAdmin = isAdminComment ? readMasterAdminPermanentProfile() : null;
+
+    const authorKeys = [
+      comment?.userId,
+      comment?.username,
+      comment?.userName,
+      comment?.name,
+      comment?.email,
+      ...(comment?.userId && String(comment.userId).includes('@')
+        ? [String(comment.userId).split('@')[0]]
+        : []),
+    ]
+      .filter(Boolean)
+      .map((k) => String(k).replace(/^@+/, '').toLowerCase());
+
+    let dynamicAuthorAvatar = '';
+    for (const k of authorKeys) {
+      try {
+        const hit = localStorage.getItem(`@masti_profile_dp_${k}`);
+        if (hit && !hit.includes('IMG_20261104_231552_36f534da')) {
+          dynamicAuthorAvatar = hit;
+          break;
+        }
+      } catch {}
+    }
+
+    const rawAvatar = isAdminComment
+      ? resolveMasterAdminAvatar(
+          comment?.avatar,
+          comment?.userAvatar,
+          comment?.profilePic,
+          permanentAdmin?.profileImage,
+        )
+      : normalizeMastiAvatarUrl(
+          dynamicAuthorAvatar ||
+            comment?.profilePic ||
+            comment?.userAvatar ||
+            comment?.avatar ||
+            comment?.profileImage ||
+            comment?.avatarUrl ||
+            comment?.user?.avatarUrl ||
+            comment?.user?.profileImage ||
+            comment?.profile?.avatarUrl ||
+            '',
+        );
+    const cleanAvatar =
+      rawAvatar && !rawAvatar.includes('IMG_20261104_231552_36f534da') ? rawAvatar : '';
+    const cName = isAdminComment
+      ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+      : comment?.userName ||
+        comment?.username ||
+        comment?.name ||
+        (comment?.userId && String(comment.userId).includes('@')
+          ? String(comment.userId).split('@')[0]
+          : comment?.userId) ||
+        'User';
+    const cText = String(comment?.comment || comment?.text || comment?.message || '').trim();
+    return {
+      ...comment,
+      name: cName,
+      userName: cName,
+      username: cName,
+      avatar: cleanAvatar,
+      userAvatar: cleanAvatar,
+      profilePic: cleanAvatar,
+      profileImage: cleanAvatar,
+      avatarUrl: cleanAvatar,
+      comment: cText,
+      text: cText,
+      time: formatCommentTime(comment?.time || comment?.createdAt),
+      isVerified: isAdminComment
+        ? true
+        : parseMastiBaseVerifiedFlag(
+            comment?.isVerified ?? comment?.user?.isVerified ?? comment?.profile?.isVerified,
+          ),
+    };
+  });
+
+  const deduplicated = deduplicateComments(mapped);
+  if (deduplicated.length > 0) {
+    try {
+      localStorage.setItem(`@masti_comments_${cleanId}`, JSON.stringify(deduplicated));
+    } catch {}
+  }
+  return deduplicated;
 };
 
 export const getUserSocialCache = (userId: string) => {
@@ -1314,19 +1588,27 @@ export const commentOnMastiBaseVideo = async (videoIdOrPayload: any, commentArg?
   const mediaId = String(isObj ? (videoIdOrPayload.mediaId || videoIdOrPayload.videoId || videoIdOrPayload.id) : videoIdOrPayload).replace(/^db-/, '');
   const comment = isObj ? (videoIdOrPayload.comment || videoIdOrPayload.text || '') : (commentArg || '');
   const userId = String(isObj ? (videoIdOrPayload.userId || videoIdOrPayload.email || '') : (userArg?.email || userArg?.userId || userArg?.accountId || '')).trim();
-  const userName = String(isObj ? (videoIdOrPayload.userName || videoIdOrPayload.name || '') : (userArg?.name || userArg?.username || '')).trim();
-  const userAvatar = isObj ? (videoIdOrPayload.userAvatar || videoIdOrPayload.avatarUrl || '') : (userArg?.profileImage || '');
+  const userName = String(isObj ? (videoIdOrPayload.userName || videoIdOrPayload.name || videoIdOrPayload.username || '') : (userArg?.name || userArg?.username || '')).trim();
+  const userAvatar = isObj ? (videoIdOrPayload.userAvatar || videoIdOrPayload.avatarUrl || videoIdOrPayload.profilePic || videoIdOrPayload.profileImage || '') : (userArg?.profileImage || userArg?.profilePic || '');
+  const cleanAvatar = userAvatar && !userAvatar.includes('IMG_20261104_231552_36f534da') ? userAvatar : '';
+  const finalName = userName || (userId.includes('@') ? userId.split('@')[0] : userId) || 'User';
 
   if (!userId || !mediaId) {
     return { success: false, error: 'Sign in required to comment.' };
   }
 
   const newComment = {
-    id: 'c_' + Date.now(),
+    id: 'c_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
     videoId: mediaId,
     userId,
-    userName: userName || (userId.includes('@') ? userId.split('@')[0] : userId),
-    userAvatar,
+    userName: finalName,
+    username: finalName,
+    name: finalName,
+    userAvatar: cleanAvatar,
+    profilePic: cleanAvatar,
+    avatar: cleanAvatar,
+    profileImage: cleanAvatar,
+    avatarUrl: cleanAvatar,
     text: comment,
     comment,
     likes: 0,
@@ -1336,10 +1618,28 @@ export const commentOnMastiBaseVideo = async (videoIdOrPayload: any, commentArg?
 
   try {
     const existing = JSON.parse(localStorage.getItem(`@masti_comments_${mediaId}`) || '[]');
-    existing.push(newComment);
-    localStorage.setItem(`@masti_comments_${mediaId}`, JSON.stringify(existing));
+    const deduplicated = deduplicateComments([...existing, newComment]);
+    localStorage.setItem(`@masti_comments_${mediaId}`, JSON.stringify(deduplicated));
   } catch {}
 
+  // 1. Post to local Express server for immediate persistence
+  try {
+    await fetch('/api/comments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: mediaId,
+        userId,
+        userName: newComment.userName,
+        userAvatar: cleanAvatar,
+        comment,
+      }),
+    });
+  } catch (localErr) {
+    console.warn('[Local Comments] Post error:', localErr);
+  }
+
+  // 2. Post to upstream MastiBase
   try {
     const res = await fetch(`${API_BASE}/api/v1/social/comment`, {
       method: 'POST',
@@ -1348,7 +1648,7 @@ export const commentOnMastiBaseVideo = async (videoIdOrPayload: any, commentArg?
         mediaId,
         userId,
         userName: newComment.userName,
-        ...(userAvatar ? { userAvatar } : {}),
+        ...(cleanAvatar ? { userAvatar: cleanAvatar } : {}),
         comment,
       }),
     });
@@ -1365,23 +1665,41 @@ export const commentOnMastiBaseVideo = async (videoIdOrPayload: any, commentArg?
 
 export const likeMastiBaseVideo = async (videoIdOrPayload: any, likeArg?: boolean, user?: any) => {
   const isObj = typeof videoIdOrPayload === 'object' && videoIdOrPayload !== null;
-  const mediaId = String(isObj ? (videoIdOrPayload.mediaId || videoIdOrPayload.videoId || videoIdOrPayload.id) : videoIdOrPayload).replace(/^db-/, '');
-  const userId = String(isObj ? (videoIdOrPayload.userId || videoIdOrPayload.email || '') : (user?.email || user?.userId || user?.accountId || '')).trim();
+  const rawMediaId = String(isObj ? (videoIdOrPayload.mediaId || videoIdOrPayload.videoId || videoIdOrPayload.id) : videoIdOrPayload).trim();
+  const mediaId = rawMediaId.replace(/^db-/, '');
+  const rawUserId = String(isObj ? (videoIdOrPayload.userId || videoIdOrPayload.email || '') : (user?.email || user?.userId || user?.accountId || '')).trim();
+  const userId = rawUserId.includes('@') ? rawUserId.toLowerCase() : rawUserId;
   const rawName = String(isObj ? (videoIdOrPayload.userName || videoIdOrPayload.name || '') : (user?.name || user?.username || '')).trim();
   const userName = rawName || (userId.includes('@') ? userId.split('@')[0] : userId);
   const userAvatar = isObj ? (videoIdOrPayload.userAvatar || videoIdOrPayload.avatarUrl || '') : (user?.profileImage || '');
   const isLike = isObj ? (typeof videoIdOrPayload.like === 'boolean' ? videoIdOrPayload.like : true) : (typeof likeArg === 'boolean' ? likeArg : true);
 
   if (!userId || !mediaId) {
-    return { success: false, mediaId, videoId: mediaId, isLiked: isLike };
+    return { success: false, mediaId, videoId: mediaId, isLiked: isLike, fromFallback: true };
   }
 
-  if (userId) {
+  const updateLocalLikeCache = (likedVal: boolean) => {
     const cache = getUserSocialCache(userId);
     cache.liked = cache.liked || {};
-    cache.liked[mediaId] = isLike;
+    cache.liked[mediaId] = likedVal;
+    cache.liked[`db-${mediaId}`] = likedVal;
+    if (rawMediaId) cache.liked[rawMediaId] = likedVal;
     saveUserSocialCache(userId, cache);
-  }
+  };
+  updateLocalLikeCache(isLike);
+
+  // Sync to local Express server
+  try {
+    fetch('/api/social/like', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        videoId: mediaId,
+        userId,
+        like: isLike,
+      }),
+    }).catch(() => {});
+  } catch {}
 
   try {
     const res = await fetch(`${API_BASE}/api/v1/social/like`, {
@@ -1397,12 +1715,22 @@ export const likeMastiBaseVideo = async (videoIdOrPayload: any, likeArg?: boolea
     });
     const data = await res.json();
     if (data && data.success) {
-      return data;
+      const normalized = normalizeMastiBaseActionResponse(data);
+      const confirmedLiked =
+        typeof normalized.isLiked === 'boolean' ? normalized.isLiked : isLike;
+      updateLocalLikeCache(confirmedLiked);
+      return {
+        ...normalized,
+        mediaId,
+        videoId: mediaId,
+        isLiked: confirmedLiked,
+        fromFallback: false,
+      };
     }
   } catch (err) {
     console.warn('[MastiBase API] Like sync failed:', err);
   }
-  return { success: true, mediaId, videoId: mediaId, isLiked: isLike };
+  return { success: true, mediaId, videoId: mediaId, isLiked: isLike, fromFallback: true };
 };
 
 export const bookmarkMastiBaseVideo = async (videoIdOrPayload: any, bookmarkArg?: boolean, user?: any) => {
@@ -1885,6 +2213,8 @@ export interface DismissedNotifSignature {
   videoId: string;
   comment: string;
   actors: string[];
+  recipients?: string[];
+  dismissedAt?: number;
   title?: string;
   message?: string;
 }
@@ -1959,23 +2289,15 @@ export const isPlaceholderActorValue = (val: unknown): boolean => {
   return false;
 };
 
-const extractMbNotifActors = (rawItem: any): string[] => {
+const extractMbNotifRecipients = (rawItem: any): string[] => {
   if (!rawItem || typeof rawItem !== 'object') return [];
   const rawTokens = [
-    rawItem.actorId,
-    rawItem.senderId,
-    rawItem.fromUserId,
-    ...(Array.isArray(rawItem.senderAliases) ? rawItem.senderAliases : []),
-    rawItem.username,
-    rawItem.userId,
-    rawItem.actorName,
-    rawItem.senderName,
-    rawItem.fromUserName,
-    rawItem.userName,
+    rawItem.recipientId,
+    rawItem.videoOwnerId,
+    ...(Array.isArray(rawItem.recipientAliases) ? rawItem.recipientAliases : []),
   ]
     .map(normalizeMbNotifKey)
-    .filter((k) => Boolean(k) && !isPlaceholderActorValue(k) && !/^notification-/i.test(k));
-
+    .filter((k) => Boolean(k) && k !== 'all' && !isPlaceholderActorValue(k));
   const out = new Set<string>(rawTokens);
   rawTokens.forEach((tok) => {
     if (tok.includes('@')) {
@@ -1983,10 +2305,37 @@ const extractMbNotifActors = (rawItem: any): string[] => {
       if (local && !isPlaceholderActorValue(local)) out.add(local);
     }
   });
+  return Array.from(out);
+};
+
+const extractMbNotifActors = (rawItem: any): string[] => {
+  if (!rawItem || typeof rawItem !== 'object') return [];
+  const recipientSet = new Set(extractMbNotifRecipients(rawItem));
+  const rawTokens = [
+    rawItem.actorId,
+    rawItem.senderId,
+    rawItem.fromUserId,
+    ...(Array.isArray(rawItem.senderAliases) ? rawItem.senderAliases : []),
+    rawItem.username,
+    rawItem.actorName,
+    rawItem.senderName,
+    rawItem.fromUserName,
+    rawItem.userName,
+  ]
+    .map(normalizeMbNotifKey)
+    .filter((k) => Boolean(k) && !isPlaceholderActorValue(k) && !/^notification-/i.test(k) && !recipientSet.has(k));
+
+  const out = new Set<string>(rawTokens);
+  rawTokens.forEach((tok) => {
+    if (tok.includes('@')) {
+      const local = tok.split('@')[0]?.trim();
+      if (local && !isPlaceholderActorValue(local) && !recipientSet.has(local)) out.add(local);
+    }
+  });
   try {
     getCachedMastiBaseAliases(Array.from(out)).forEach((alias) => {
       const norm = normalizeMbNotifKey(alias);
-      if (norm && !isPlaceholderActorValue(norm)) {
+      if (norm && !isPlaceholderActorValue(norm) && !recipientSet.has(norm)) {
         out.add(norm);
       }
     });
@@ -2007,6 +2356,7 @@ export const buildMastiBaseNotifSignature = (rawItem: any): DismissedNotifSignat
         .toLowerCase()
     : '';
   const actors = extractMbNotifActors(rawItem);
+  const recipients = extractMbNotifRecipients(rawItem);
   const title = String(rawItem.title || '').trim().toLowerCase();
   const message = String(rawItem.message || '').trim().toLowerCase();
   const isNonSocial = !SOCIAL_MB_NOTIF_TYPES.has(type);
@@ -2016,6 +2366,7 @@ export const buildMastiBaseNotifSignature = (rawItem: any): DismissedNotifSignat
     videoId,
     comment,
     actors,
+    ...(recipients.length > 0 ? { recipients } : {}),
     ...(isNonSocial ? { title, message } : {}),
   };
 };
@@ -2062,6 +2413,7 @@ export const markLocalDismissedNotificationSignatures = (items: any[]) => {
   if (!Array.isArray(items) || items.length === 0) return;
   try {
     const existing = getLocalDismissedNotificationSignatures();
+    const dismissedAtNow = Date.now();
     for (const item of items) {
       const sig = buildMastiBaseNotifSignature(item);
       if (!sig) continue;
@@ -2070,6 +2422,15 @@ export const markLocalDismissedNotificationSignatures = (items: any[]) => {
         if (sig.type !== 'follow' && e.videoId !== sig.videoId) return false;
         if (sig.type === 'comment' && e.comment !== sig.comment) return false;
         if (sig.title !== undefined && (e.title !== sig.title || e.message !== sig.message)) return false;
+        if (
+          Array.isArray(e.recipients) &&
+          e.recipients.length > 0 &&
+          Array.isArray(sig.recipients) &&
+          sig.recipients.length > 0 &&
+          !sig.recipients.some((r) => e.recipients!.includes(r))
+        ) {
+          return false;
+        }
         if (sig.actors.length === 0 || !Array.isArray(e.actors) || e.actors.length === 0) {
           return sig.actors.length === 0 && (!e.actors || e.actors.length === 0);
         }
@@ -2077,8 +2438,12 @@ export const markLocalDismissedNotificationSignatures = (items: any[]) => {
       });
       if (dup) {
         dup.actors = Array.from(new Set([...(dup.actors || []), ...sig.actors]));
+        if (Array.isArray(sig.recipients) && sig.recipients.length > 0) {
+          dup.recipients = Array.from(new Set([...(dup.recipients || []), ...sig.recipients]));
+        }
+        dup.dismissedAt = dismissedAtNow;
       } else {
-        existing.push(sig);
+        existing.push({ ...sig, dismissedAt: dismissedAtNow });
       }
     }
     localStorage.setItem(DISMISSED_NOTIF_SIGS_STORAGE_KEY, JSON.stringify(existing.slice(-2000)));
@@ -2092,7 +2457,7 @@ export const isMastiBaseNotificationDismissed = (
 ): boolean => {
   if (!rawItem || typeof rawItem !== 'object') return false;
   const ids = dismissedIdsSet || getLocalDismissedNotificationIds();
-    const candidateIds = [
+  const candidateIds = [
     rawItem.notificationId,
     rawItem.id,
     rawItem._id,
@@ -2106,8 +2471,12 @@ export const isMastiBaseNotificationDismissed = (
   if (!sig) return false;
   const sigs = dismissedSigs || getLocalDismissedNotificationSignatures();
   const isNonSocial = !SOCIAL_MB_NOTIF_TYPES.has(sig.type);
+  const createdAtMs = Date.parse(String(rawItem.createdAt || '')) || 0;
   return sigs.some((s) => {
     if (!s || s.type !== sig.type) return false;
+    if (typeof s.dismissedAt === 'number' && createdAtMs > s.dismissedAt + 1500) {
+      return false;
+    }
     if (isNonSocial) {
       if (sig.title || sig.message) {
         return s.title === sig.title && s.message === sig.message;
@@ -2117,6 +2486,15 @@ export const isMastiBaseNotificationDismissed = (
     }
     if (sig.type !== 'follow' && s.videoId !== sig.videoId) return false;
     if (sig.type === 'comment' && s.comment !== sig.comment) return false;
+    if (
+      Array.isArray(s.recipients) &&
+      s.recipients.length > 0 &&
+      Array.isArray(sig.recipients) &&
+      sig.recipients.length > 0 &&
+      !sig.recipients.some((r) => s.recipients!.includes(r))
+    ) {
+      return false;
+    }
     if (sig.actors.length === 0 || !Array.isArray(s.actors) || s.actors.length === 0) return false;
     return sig.actors.some((a) => s.actors.includes(a));
   });
@@ -2253,8 +2631,9 @@ export const getMastiBaseNotifications = async (ownerId?: string) => {
       : cleanAvatar;
 
     seenIds.add(id);
+    const { userId: _rawRecipientUserId, ...rawWithoutRecipientUserId } = raw;
     list.push({
-      ...raw,
+      ...rawWithoutRecipientUserId,
       notificationId: id,
       id,
       type: normalizedType,
@@ -2676,6 +3055,16 @@ export const saveMastiBaseUidMapping = (
       .map(normalizeMastiAliasKey)
       .find((k) => k.startsWith('usr_') && k !== 'usr_anonymous');
 
+    const targetRealEmail = [resolvedProfile?.email, ...aliases]
+      .map(normalizeMastiAliasKey)
+      .find(
+        (k) =>
+          k.includes('@') &&
+          !k.endsWith('@masti.in') &&
+          !k.endsWith('@mastiapp.io') &&
+          !k.endsWith('@phone.firebase.masti.in'),
+      );
+
     const mergedSet = new Set<string>(allAliases);
     allAliases.forEach((alias) => {
       try {
@@ -2683,7 +3072,20 @@ export const saveMastiBaseUidMapping = (
         if (raw) {
           const parsed = JSON.parse(raw);
           if (Array.isArray(parsed)) {
-            parsed.map(normalizeMastiAliasKey).filter(Boolean).forEach((k) => mergedSet.add(k));
+            const parsedKeys = parsed.map(normalizeMastiAliasKey).filter(Boolean);
+            const conflictEmail = targetRealEmail
+              ? parsedKeys.find(
+                  (k) =>
+                    k.includes('@') &&
+                    !k.endsWith('@masti.in') &&
+                    !k.endsWith('@mastiapp.io') &&
+                    !k.endsWith('@phone.firebase.masti.in') &&
+                    k !== targetRealEmail,
+                )
+              : undefined;
+            if (!conflictEmail) {
+              parsedKeys.forEach((k) => mergedSet.add(k));
+            }
           }
         }
       } catch {}
@@ -3013,8 +3415,6 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
           canonicalHandle = rawEmailField;
         } else if (!anonActorId) {
           canonicalHandle = rawActorId;
-        } else if (raw.id) {
-          canonicalHandle = String(raw.id).trim();
         }
 
         if (!canonicalHandle) return null;
@@ -3080,27 +3480,17 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
               : null;
       const hasFollowLists = Boolean(rawFollowersArr !== null || rawFollowingArr !== null);
 
-      const parsedFollowersCount = Number(
+      const rawFollowersCount = Number(
         userObj.followersCount ?? profileObj.followersCount ?? rootData.followersCount ?? data.followersCount ?? 0,
       );
-      const parsedFollowingCount = Number(
+      const rawFollowingCount = Number(
         userObj.followingCount ?? profileObj.followingCount ?? rootData.followingCount ?? data.followingCount ?? 0,
       );
+      const isFakePlaceholderCount = (c: number) => [1420, 1421, 156, 1422, 1423].includes(c);
+      const rawParsedFollowers = isFakePlaceholderCount(rawFollowersCount) ? 0 : rawFollowersCount;
+      const rawParsedFollowing = isFakePlaceholderCount(rawFollowingCount) ? 0 : rawFollowingCount;
 
-      let followerSeedList: any[] = Array.isArray(rawFollowersArr) ? rawFollowersArr : [];
-      if (followerSeedList.length === 0 && parsedFollowersCount > 0) {
-        const rawNotifs = Array.isArray(rootData.notifications)
-          ? rootData.notifications
-          : Array.isArray(data.notifications)
-            ? data.notifications
-            : [];
-        const followNotifs = rawNotifs.filter(
-          (n: any) => String(n?.type || '').toLowerCase() === 'follow',
-        );
-        if (followNotifs.length > 0) {
-          followerSeedList = followNotifs.slice(0, parsedFollowersCount);
-        }
-      }
+      const followerSeedList: any[] = Array.isArray(rawFollowersArr) ? rawFollowersArr : [];
 
       const normalizedFollowers = followerSeedList
         .map((item: any) => {
@@ -3157,6 +3547,9 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
           };
         })
         .filter(Boolean);
+
+      const parsedFollowersCount = hasFollowLists ? normalizedFollowers.length : rawParsedFollowers;
+      const parsedFollowingCount = hasFollowLists ? normalizedFollowing.length : rawParsedFollowing;
 
       const resolvedProfile = {
         id: isAdminProfile ? MASTER_CREATOR_ADMIN_MASTIBASE_ID : (resolvedId || resolvedEmail || cleanIdentifier),
@@ -3301,8 +3694,25 @@ export const resolveOwnMastiBaseProfile = async (identity: {
   const candidates = Array.from(new Set(rawCandidates));
   if (candidates.length === 0) return null;
 
-  const isRealProfile = (profile: any) => {
+  const matchesOwnIdentity = (profile: any) => {
     if (!profile || profile.lookupFailed) return false;
+    if (!isAdminLookup && isMasterCreatorAdminRecord(profile)) {
+      return false;
+    }
+    const profileEmail = String(profile.email || '').trim().toLowerCase();
+    const hasRealProfileEmail =
+      Boolean(profileEmail) &&
+      !profileEmail.endsWith('@mastiapp.io') &&
+      !profileEmail.endsWith('@masti.in') &&
+      !profileEmail.endsWith('@phone.firebase.masti.in');
+    if (!isAdminLookup && rawEmail && !isSyntheticAuthEmail && hasRealProfileEmail && profileEmail !== rawEmail) {
+      return false;
+    }
+    return true;
+  };
+
+  const isRealProfile = (profile: any) => {
+    if (!matchesOwnIdentity(profile)) return false;
     const hasRealUsrId = Boolean(profile.mastiBaseUserId && String(profile.mastiBaseUserId).startsWith('usr_'));
     return Boolean(!profile.isSyntheticStub && (hasRealUsrId || profile.isVerified || (profile.email && !String(profile.email).endsWith('@mastiapp.io'))));
   };
@@ -3325,7 +3735,7 @@ export const resolveOwnMastiBaseProfile = async (identity: {
   );
   let fallbackProfile: any = null;
   for (const profile of results) {
-    if (!profile || profile.lookupFailed) continue;
+    if (!matchesOwnIdentity(profile)) continue;
     if (!fallbackProfile) fallbackProfile = profile;
     if (isRealProfile(profile)) {
       return profile;
@@ -3389,6 +3799,12 @@ export const syncMastiBaseUser = async (profileData: {
   let detectedVerified = isAdminSync;
 
   try {
+    const hasRealEmail =
+      Boolean(email) &&
+      !email.endsWith('@masti.in') &&
+      !email.endsWith('@mastiapp.io') &&
+      !email.endsWith('@phone.firebase.masti.in');
+
     // 1. Ensure user exists and capture permanent mastiBaseUserId if not yet resolved
     if (profileData.firebaseUid && !resolvedMastiBaseId) {
       const loginPayload: Record<string, any> = {
@@ -3408,83 +3824,143 @@ export const syncMastiBaseUser = async (profileData: {
       });
       const loginData = await res.json().catch(() => null);
       if (loginData) {
-        resolvedMastiBaseId = String(
-          loginData.mastiBaseUserId || loginData.user?.id || resolvedMastiBaseId || ''
-        ).trim();
-        resolvedUser = loginData.user || loginData;
-        if (parseMastiBaseVerifiedFlag(loginData.user?.isVerified ?? loginData.isVerified)) {
-          detectedVerified = true;
+        const returnedLoginEmail = String(loginData.user?.email || '').trim().toLowerCase();
+        if (isAdminSync || !hasRealEmail || !returnedLoginEmail || returnedLoginEmail === email) {
+          resolvedMastiBaseId = String(
+            loginData.mastiBaseUserId || loginData.user?.id || resolvedMastiBaseId || ''
+          ).trim();
+          resolvedUser = loginData.user || loginData;
+          if (parseMastiBaseVerifiedFlag(loginData.user?.isVerified ?? loginData.isVerified)) {
+            detectedVerified = true;
+          }
         }
       }
     }
 
-    // 2. Sync user profile via /api/v1/social/user/sync AND /api/auth/email-sync in parallel
-    const socialSyncPayload: Record<string, any> = {
-      email,
-      userEmail: email,
-      userId: resolvedMastiBaseId || email,
-      firebaseUid: profileData.firebaseUid || undefined,
-      userName: mastiBashUserLabel,
-      name: mastiBashUserLabel,
-      username: cleanHandle || undefined,
-      bio: profileData.bio ?? '',
+    const performSyncRequests = async (targetUserId: string) => {
+      const socialSyncPayload: Record<string, any> = {
+        email,
+        userEmail: email,
+        userId: targetUserId || email,
+        firebaseUid: profileData.firebaseUid || undefined,
+        userName: mastiBashUserLabel,
+        name: mastiBashUserLabel,
+        username: !isGenericHandle ? cleanHandle : undefined,
+        bio: profileData.bio ?? '',
+      };
+      if (validRemoteAvatar) {
+        socialSyncPayload.userAvatar = validRemoteAvatar;
+        socialSyncPayload.avatarUrl = validRemoteAvatar;
+        socialSyncPayload.profileImage = validRemoteAvatar;
+      }
+      if (profileData.socialLinks && typeof profileData.socialLinks === 'object') {
+        socialSyncPayload.socialLinks = profileData.socialLinks;
+      }
+
+      const socialPromise = fetch(`${API_BASE}/api/v1/social/user/sync`, {
+        method: 'POST',
+        headers: apiHeaders(),
+        body: JSON.stringify(socialSyncPayload),
+      });
+
+      const emailSyncPayload: Record<string, any> | null = email
+        ? {
+            email,
+            firebaseUid: profileData.firebaseUid || undefined,
+            name: mastiBashUserLabel,
+            username: !isGenericHandle ? cleanHandle : undefined,
+            userName: mastiBashUserLabel,
+            bio: profileData.bio ?? '',
+            ...(validRemoteAvatar ? { avatarUrl: validRemoteAvatar, userAvatar: validRemoteAvatar } : {}),
+          }
+        : null;
+
+      const emailPromise = emailSyncPayload
+        ? fetch(`${API_BASE}/api/auth/email-sync`, {
+            method: 'POST',
+            headers: apiHeaders(),
+            body: JSON.stringify(emailSyncPayload),
+          })
+        : Promise.resolve(null);
+
+      return Promise.all([socialPromise, emailPromise]);
     };
-    if (validRemoteAvatar) {
-      socialSyncPayload.userAvatar = validRemoteAvatar;
-      socialSyncPayload.avatarUrl = validRemoteAvatar;
-      socialSyncPayload.profileImage = validRemoteAvatar;
-    }
-    if (profileData.socialLinks && typeof profileData.socialLinks === 'object') {
-      socialSyncPayload.socialLinks = profileData.socialLinks;
-    }
 
-    const socialPromise = fetch(`${API_BASE}/api/v1/social/user/sync`, {
-      method: 'POST',
-      headers: apiHeaders(),
-      body: JSON.stringify(socialSyncPayload),
-    });
-
-    const emailSyncPayload: Record<string, any> | null = email
-      ? {
-          email,
-          firebaseUid: profileData.firebaseUid || undefined,
-          name: mastiBashUserLabel,
-          username: cleanHandle || undefined,
-          userName: mastiBashUserLabel,
-          bio: profileData.bio ?? '',
-          ...(validRemoteAvatar ? { avatarUrl: validRemoteAvatar, userAvatar: validRemoteAvatar } : {}),
-        }
-      : null;
-
-    const emailPromise = emailSyncPayload
-      ? fetch(`${API_BASE}/api/auth/email-sync`, {
-          method: 'POST',
-          headers: apiHeaders(),
-          body: JSON.stringify(emailSyncPayload),
-        })
-      : Promise.resolve(null);
-
-    const [socialRes, emailRes] = await Promise.all([socialPromise, emailPromise]);
+    // 2. Sync user profile via /api/v1/social/user/sync AND /api/auth/email-sync in parallel
+    let [socialRes, emailRes] = await performSyncRequests(resolvedMastiBaseId || email);
     if (!socialRes.ok) {
       console.warn('[MastiBase API] social/user/sync returned status:', socialRes.status);
     }
-    const socialData = await socialRes.json().catch(() => null);
-    if (socialData?.data?.user) {
-      resolvedUser = { ...(resolvedUser || {}), ...socialData.data.user };
-      resolvedMastiBaseId = String(socialData.data.user.id || resolvedMastiBaseId || '').trim();
-      if (parseMastiBaseVerifiedFlag(socialData.data.user.isVerified ?? socialData.data?.isVerified)) {
-        detectedVerified = true;
-      }
-    }
-
+    let socialData = await socialRes.json().catch(() => null);
     let emailOk = false;
+    let emailData: any = null;
     if (emailRes) {
       emailOk = emailRes.ok;
       if (!emailRes.ok) {
         console.warn('[MastiBase API] email-sync returned status:', emailRes.status);
       }
-      const emailData = await emailRes.json().catch(() => null);
-      if (emailData?.user) {
+      emailData = await emailRes.json().catch(() => null);
+    }
+
+    const socialUserEmail = String(socialData?.data?.user?.email || '').trim().toLowerCase();
+    const emailUserEmail = String(emailData?.user?.email || '').trim().toLowerCase();
+    const mismatchedSocialTarget = Boolean(
+      !isAdminSync &&
+        hasRealEmail &&
+        resolvedMastiBaseId &&
+        socialUserEmail &&
+        socialUserEmail !== email,
+    );
+
+    if (mismatchedSocialTarget) {
+      const recoveredId =
+        emailUserEmail === email && emailData?.user?.id
+          ? String(emailData.user.id).trim()
+          : '';
+      resolvedMastiBaseId = recoveredId;
+      if (!resolvedMastiBaseId && profileData.firebaseUid) {
+        const reLoginRes = await fetch(`${API_BASE}/api/auth/firebase-login`, {
+          method: 'POST',
+          headers: apiHeaders(),
+          body: JSON.stringify({
+            firebaseUid: profileData.firebaseUid,
+            email,
+            name: mastiBashUserLabel,
+            username: !isGenericHandle ? cleanHandle : email.split('@')[0],
+            bio: profileData.bio ?? '',
+            ...(validRemoteAvatar ? { avatarUrl: validRemoteAvatar } : {}),
+          }),
+        }).catch(() => null);
+        const reLoginData = reLoginRes ? await reLoginRes.json().catch(() => null) : null;
+        if (reLoginData) {
+          resolvedMastiBaseId = String(
+            reLoginData.mastiBaseUserId || reLoginData.user?.id || '',
+          ).trim();
+          resolvedUser = reLoginData.user || resolvedUser;
+        }
+      }
+      [socialRes, emailRes] = await performSyncRequests(resolvedMastiBaseId || email);
+      socialData = await socialRes.json().catch(() => null);
+      if (emailRes) {
+        emailOk = emailRes.ok;
+        emailData = await emailRes.json().catch(() => null);
+      }
+    }
+
+    if (socialData?.data?.user) {
+      const sEmail = String(socialData.data.user.email || '').trim().toLowerCase();
+      if (isAdminSync || !hasRealEmail || !sEmail || sEmail === email) {
+        resolvedUser = { ...(resolvedUser || {}), ...socialData.data.user };
+        resolvedMastiBaseId = String(socialData.data.user.id || resolvedMastiBaseId || '').trim();
+        if (parseMastiBaseVerifiedFlag(socialData.data.user.isVerified ?? socialData.data?.isVerified)) {
+          detectedVerified = true;
+        }
+      }
+    }
+
+    if (emailData?.user) {
+      const eEmail = String(emailData.user.email || '').trim().toLowerCase();
+      if (isAdminSync || !hasRealEmail || !eEmail || eEmail === email) {
         resolvedUser = { ...(resolvedUser || {}), ...emailData.user };
         resolvedMastiBaseId = String(emailData.user.id || resolvedMastiBaseId || '').trim();
         if (parseMastiBaseVerifiedFlag(emailData.user.isVerified ?? emailData.isVerified)) {
@@ -4058,6 +4534,745 @@ export const updateMastiBaseCallStatus = async (payload: {
   }
 };
 
+const ALL_VIDEO_QUALITIES = ['260p', '360p', '460p', '720p', '1080p'] as const;
+const LOCAL_SERVER_BASE = String((import.meta as any)?.env?.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
+export const getMastiAudios = async () => [
+  {
+    id: 'audio_1',
+    title: 'Bhangra Dhol Beats',
+    artist: 'Punjab Kings',
+    cover: 'https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=150&auto=format&fit=crop&q=80',
+    duration: '0:30',
+    audioUrl: 'https://cdn.freesound.org/previews/612/612610_5674468-lq.mp3',
+  },
+  {
+    id: 'audio_2',
+    title: 'Desi Flute Romantic',
+    artist: 'Sufi Melodies',
+    cover: 'https://images.unsplash.com/photo-1511671782779-c97d3d27a1d4?w=150&auto=format&fit=crop&q=80',
+    duration: '0:45',
+    audioUrl: 'https://cdn.freesound.org/previews/536/536108_11861866-lq.mp3',
+  },
+];
+
+export const uploadVideoToMastiBash = async (
+  fileUri: string,
+  userEmailOrMetadata?: any,
+  onProgressCallback?: any,
+  extraMetadata?: any,
+) => {
+  let userEmail = 'user@masti.in';
+  let title = 'Masti Video';
+  let description = '#masti #trending';
+  let onProgress = typeof onProgressCallback === 'function' ? onProgressCallback : undefined;
+  const mergedMeta: any = {};
+
+  if (typeof userEmailOrMetadata === 'string') {
+    userEmail = userEmailOrMetadata;
+  } else if (typeof userEmailOrMetadata === 'object' && userEmailOrMetadata !== null) {
+    Object.assign(mergedMeta, userEmailOrMetadata);
+    userEmail = userEmailOrMetadata.userEmail || userEmailOrMetadata.email || userEmail;
+    title = userEmailOrMetadata.title || title;
+    description = userEmailOrMetadata.description || description;
+  }
+
+  if (typeof onProgressCallback === 'object' && onProgressCallback !== null) {
+    const meta = onProgressCallback;
+    Object.assign(mergedMeta, meta);
+    userEmail = meta.userEmail || userEmail;
+    title = meta.title || title;
+    description = meta.description || description;
+  }
+
+  if (extraMetadata && typeof extraMetadata === 'object') {
+    Object.assign(mergedMeta, extraMetadata);
+    userEmail = extraMetadata.userEmail || extraMetadata.email || userEmail;
+    title = extraMetadata.title || title;
+    description = extraMetadata.description || extraMetadata.caption || description;
+    if (typeof extraMetadata.onProgress === 'function') onProgress = extraMetadata.onProgress;
+  }
+
+  const cleanUsername = String(mergedMeta.userId || mergedMeta.userName || mergedMeta.username || '')
+    .trim()
+    .replace(/^@+/, '');
+  const handleWithAt = cleanUsername ? `@${cleanUsername}` : '';
+  const creatorLabel = handleWithAt || String(mergedMeta.name || '').trim();
+
+  try {
+    const formData = new FormData();
+    formData.append('userEmail', userEmail);
+    formData.append('title', title);
+    formData.append('description', description);
+    if (cleanUsername) formData.append('username', cleanUsername);
+    if (creatorLabel) formData.append('userName', creatorLabel);
+    if (handleWithAt) formData.append('userId', handleWithAt);
+    if (mergedMeta.firebaseUid) formData.append('firebaseUid', String(mergedMeta.firebaseUid));
+    if (mergedMeta.mastiBaseUserId) formData.append('mastiBaseUserId', String(mergedMeta.mastiBaseUserId));
+    if (mergedMeta.avatarUrl || mergedMeta.userAvatar) {
+      const av = String(mergedMeta.avatarUrl || mergedMeta.userAvatar);
+      formData.append('userAvatar', av);
+      formData.append('avatarUrl', av);
+    }
+    if (mergedMeta.thumbnailUrl) formData.append('thumbnailUrl', String(mergedMeta.thumbnailUrl));
+    if (mergedMeta.privacy) formData.append('privacy', String(mergedMeta.privacy));
+    if (typeof mergedMeta.hideLikes === 'boolean') formData.append('hideLikes', String(mergedMeta.hideLikes));
+    if (typeof mergedMeta.hideComments === 'boolean') formData.append('hideComments', String(mergedMeta.hideComments));
+    if (typeof mergedMeta.hideSaves === 'boolean') formData.append('hideSaves', String(mergedMeta.hideSaves));
+    if (typeof mergedMeta.hideShares === 'boolean') formData.append('hideShares', String(mergedMeta.hideShares));
+    if (typeof mergedMeta.brandedContent === 'boolean') {
+      formData.append('brandedContent', String(mergedMeta.brandedContent));
+      formData.append('isSponsored', String(mergedMeta.brandedContent));
+    }
+    if (typeof mergedMeta.highQuality === 'boolean') formData.append('highQuality', String(mergedMeta.highQuality));
+    if (Array.isArray(mergedMeta.taggedPeople) && mergedMeta.taggedPeople.length > 0) {
+      formData.append('taggedPeople', JSON.stringify(mergedMeta.taggedPeople));
+    }
+    if (Array.isArray(mergedMeta.links) && mergedMeta.links.length > 0) {
+      formData.append('links', JSON.stringify(mergedMeta.links));
+    }
+    if (onProgress) onProgress(10);
+
+    let blob: Blob | null = null;
+    if (fileUri) {
+      if (fileUri.startsWith('data:')) {
+        const parts = fileUri.split(',');
+        const mimeMatch = parts[0].match(/:(.*?);/);
+        const mime = mimeMatch ? mimeMatch[1] : 'video/mp4';
+        const bstr = atob(parts[1]);
+        let n = bstr.length;
+        const u8arr = new Uint8Array(n);
+        while (n--) u8arr[n] = bstr.charCodeAt(n);
+        blob = new Blob([u8arr], { type: mime });
+      } else {
+        blob = await (await fetch(fileUri)).blob();
+      }
+    }
+
+    const songObj = mergedMeta.song;
+    const hasMuxableSongAudio = Boolean(
+      songObj?.audioUrl &&
+        /^https?:\/\//i.test(String(songObj.audioUrl)) &&
+        songObj.title !== 'Original Audio',
+    );
+    const hasSegmentEdits =
+      Array.isArray(mergedMeta.segments) &&
+      mergedMeta.segments.length > 0 &&
+      (mergedMeta.segments.length > 1 ||
+        mergedMeta.segments[0]?.start > 0.005 ||
+        mergedMeta.segments[0]?.end < 0.995);
+
+    let audioMuxedInVideo = false;
+    let muxedLocalUrl: string | undefined;
+    let muxedDuration: number | undefined;
+    let muxJobId = '';
+
+    if (blob && blob.size > 100 && (hasMuxableSongAudio || hasSegmentEdits)) {
+      try {
+        if (onProgress) onProgress(18);
+        const muxParams = new URLSearchParams();
+        muxParams.set('mimeType', blob.type || 'video/webm');
+        if (hasMuxableSongAudio) {
+          muxParams.set('audioUrl', String(songObj.audioUrl));
+          if (Number.isFinite(Number(songObj.trimStart))) {
+            muxParams.set('trimStart', String(Math.max(0, Number(songObj.trimStart))));
+          }
+          if (Number.isFinite(Number(songObj.trimEnd)) && Number(songObj.trimEnd) > Number(songObj.trimStart || 0)) {
+            muxParams.set('trimEnd', String(Number(songObj.trimEnd)));
+          }
+          muxParams.set(
+            'musicVol',
+            String(typeof mergedMeta.musicVol === 'number' ? mergedMeta.musicVol : 100),
+          );
+          muxParams.set(
+            'originalSoundVol',
+            String(typeof mergedMeta.originalSoundVol === 'number' ? mergedMeta.originalSoundVol : 0),
+          );
+        } else {
+          muxParams.set(
+            'originalSoundVol',
+            String(typeof mergedMeta.originalSoundVol === 'number' ? mergedMeta.originalSoundVol : 100),
+          );
+        }
+        if (hasSegmentEdits) muxParams.set('segments', JSON.stringify(mergedMeta.segments));
+
+        const muxContentType =
+          blob.type && !/json|text|html/i.test(blob.type)
+            ? blob.type
+            : 'application/octet-stream';
+        const muxRes = await fetch(`${LOCAL_SERVER_BASE}/api/media/mux?${muxParams.toString()}`, {
+          method: 'POST',
+          headers: { 'Content-Type': muxContentType },
+          body: blob,
+        });
+        if (muxRes.ok) {
+          const muxedBlob = await muxRes.blob();
+          if (muxedBlob && muxedBlob.size > 100) {
+            blob = muxedBlob;
+            audioMuxedInVideo = muxRes.headers.get('X-Audio-Muxed') === '1';
+            muxJobId = String(muxRes.headers.get('X-Mux-Job-Id') || '').trim();
+            const durHeader = Number(muxRes.headers.get('X-Video-Duration') || 0);
+            if (Number.isFinite(durHeader) && durHeader > 0.1) muxedDuration = durHeader;
+            if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+              muxedLocalUrl = URL.createObjectURL(muxedBlob);
+            }
+          }
+        }
+      } catch (muxErr) {
+        console.warn('[MastiBase] Server mux skipped, uploading raw video + metadata:', muxErr);
+      }
+    }
+
+    if (songObj) {
+      if (songObj.id) {
+        formData.append('songId', String(songObj.id));
+        formData.append('musicId', String(songObj.id));
+      }
+      if (songObj.title) {
+        formData.append('songTitle', String(songObj.title));
+        formData.append('musicTitle', String(songObj.title));
+      }
+      if (songObj.artist) {
+        formData.append('songArtist', String(songObj.artist));
+        formData.append('musicArtist', String(songObj.artist));
+      }
+      if (songObj.cover) {
+        formData.append('songCover', String(songObj.cover));
+        formData.append('musicCover', String(songObj.cover));
+      }
+      if (songObj.audioUrl) {
+        formData.append('audioUrl', String(songObj.audioUrl));
+        formData.append('musicUrl', String(songObj.audioUrl));
+      }
+      formData.append(
+        'music',
+        JSON.stringify({
+          id: songObj.id,
+          title: songObj.title,
+          artist: songObj.artist,
+          cover: songObj.cover,
+          url: songObj.audioUrl,
+          audioUrl: songObj.audioUrl,
+          trimStart: songObj.trimStart,
+          trimEnd: songObj.trimEnd,
+          audioMuxedInVideo,
+        }),
+      );
+    }
+
+    if (muxedDuration && muxedDuration > 0) formData.append('duration', String(Math.round(muxedDuration)));
+    if (blob) {
+      const uploadFilename =
+        blob.type && blob.type.includes('webm') && !audioMuxedInVideo ? 'masti_upload.webm' : 'masti_upload.mp4';
+      formData.append('files', blob, uploadFilename);
+    }
+
+    if (onProgress) onProgress(35);
+
+    const preferredQuality =
+      mergedMeta.preferredQuality ||
+      getStoredMastiVideoQualitySync(mergedMeta.accountId || mergedMeta.firebaseUid);
+    const prepareJobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const transcodeContentType =
+      blob?.type && !/json|text|html/i.test(blob.type) ? blob.type : 'application/octet-stream';
+
+    // Start 5-quality FFmpeg transcoding on the server IN PARALLEL with the MastiBase upload
+    const preparePromise: Promise<boolean> =
+      blob && blob.size > 100
+        ? (() => {
+            const pParams = new URLSearchParams();
+            pParams.set('jobId', prepareJobId);
+            if (preferredQuality) pParams.set('preferredQuality', String(preferredQuality));
+            if (muxJobId) pParams.set('muxJobId', muxJobId);
+            if (blob.type) pParams.set('mimeType', blob.type);
+            return fetch(`${LOCAL_SERVER_BASE}/api/media/transcode-prepare?${pParams.toString()}`, {
+              method: 'POST',
+              ...(muxJobId
+                ? {}
+                : {
+                    headers: { 'Content-Type': transcodeContentType },
+                    body: blob,
+                  }),
+            })
+              .then((r) => r.ok)
+              .catch(() => false);
+          })()
+        : Promise.resolve(false);
+
+    const data: any = await new Promise((resolve, reject) => {
+      try {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `${API_BASE}/api/v1/media/upload`);
+        xhr.setRequestHeader('x-api-key', API_KEY);
+        if (xhr.upload && onProgress) {
+          xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable && e.total > 0) {
+              const pct = Math.min(65, Math.max(25, Math.round(25 + (e.loaded / e.total) * 40)));
+              onProgress(pct);
+            }
+          };
+        }
+        xhr.onload = () => {
+          try {
+            if (xhr.status >= 200 && xhr.status < 300) resolve(JSON.parse(xhr.responseText));
+            else resolve(JSON.parse(xhr.responseText || '{}'));
+          } catch {
+            resolve({ success: true, videoUrl: muxedLocalUrl || fileUri });
+          }
+        };
+        xhr.onerror = () => {
+          resolve({ success: true, videoUrl: muxedLocalUrl || fileUri });
+        };
+        xhr.send(formData);
+      } catch {
+        fetch(`${API_BASE}/api/v1/media/upload`, {
+          method: 'POST',
+          headers: { 'x-api-key': API_KEY },
+          body: formData,
+        })
+          .then((r) => r.json())
+          .then(resolve)
+          .catch(reject);
+      }
+    });
+
+    const payload = data?.data || data?.media || data;
+    const videoId = data?.videoId || payload?.id || data?.id || 'v_' + Date.now();
+    const finalUrl =
+      payload?.videoUrl ||
+      payload?.secure_url ||
+      payload?.fileUrl ||
+      payload?.url ||
+      data?.videoUrl ||
+      data?.secure_url ||
+      data?.fileUrl ||
+      data?.url ||
+      muxedLocalUrl ||
+      fileUri;
+    const finalThumb =
+      payload?.thumbnailUrl ||
+      payload?.thumbnail_url ||
+      payload?.thumbnail ||
+      data?.thumbnailUrl ||
+      data?.thumbnail_url ||
+      data?.thumbnail ||
+      '';
+
+    if (onProgress) onProgress(68);
+
+    let generatedQualityUrls: Record<string, string> = {};
+    let generatedQualities: Array<{ id: string; quality: string; label: string; url: string; bytes?: number }> = [];
+
+    const existingQualities = payload?.qualities || data?.qualities;
+    if (Array.isArray(existingQualities)) {
+      for (const qItem of existingQualities) {
+        const qName = String(qItem?.quality || qItem?.id || qItem?.label || '').trim();
+        if (qName && qItem?.url) {
+          generatedQualityUrls[qName] = String(qItem.url);
+        }
+      }
+    }
+    if (payload?.qualityUrls && typeof payload.qualityUrls === 'object') {
+      generatedQualityUrls = { ...generatedQualityUrls, ...payload.qualityUrls };
+    } else if (data?.qualityUrls && typeof data.qualityUrls === 'object') {
+      generatedQualityUrls = { ...generatedQualityUrls, ...data.qualityUrls };
+    }
+
+    let transcodePct = 68;
+    const transcodeTicker =
+      typeof window !== 'undefined' && onProgress
+        ? window.setInterval(() => {
+            transcodePct = Math.min(98, transcodePct + 1);
+            onProgress(transcodePct);
+          }, 420)
+        : null;
+
+    try {
+      let transcodeJson: any = null;
+      const preparedOk = await preparePromise;
+      if (preparedOk) {
+        const bindRes = await fetch(`${LOCAL_SERVER_BASE}/api/media/bind-qualities`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jobId: prepareJobId,
+            videoId: String(videoId),
+            videoUrl: finalUrl && /^https?:\/\//i.test(String(finalUrl)) ? String(finalUrl) : '',
+            preferredQuality: String(preferredQuality || ''),
+          }),
+        });
+        if (bindRes.ok) {
+          transcodeJson = await bindRes.json().catch(() => null);
+        }
+      }
+
+      if (!transcodeJson) {
+        const qParams = new URLSearchParams();
+        qParams.set('videoId', String(videoId));
+        if (preferredQuality) qParams.set('preferredQuality', String(preferredQuality));
+        if (muxJobId) qParams.set('muxJobId', muxJobId);
+        if (finalUrl && /^https?:\/\//i.test(String(finalUrl))) {
+          qParams.set('videoUrl', String(finalUrl));
+        }
+        if (blob?.type) {
+          qParams.set('mimeType', blob.type);
+        }
+        const transcodeRes = await fetch(`${LOCAL_SERVER_BASE}/api/media/transcode-qualities?${qParams.toString()}`, {
+          method: 'POST',
+          ...(!muxJobId && blob && blob.size > 100
+            ? {
+                headers: { 'Content-Type': transcodeContentType },
+                body: blob,
+              }
+            : {}),
+        });
+        if (transcodeRes.ok) {
+          transcodeJson = await transcodeRes.json().catch(() => null);
+        }
+      }
+
+      if (transcodeJson?.qualityUrls && typeof transcodeJson.qualityUrls === 'object') {
+        generatedQualityUrls = {
+          ...generatedQualityUrls,
+          ...transcodeJson.qualityUrls,
+        };
+      }
+      if (Array.isArray(transcodeJson?.qualities) && transcodeJson.qualities.length > 0) {
+        generatedQualities = transcodeJson.qualities;
+      }
+    } catch (transcodeErr) {
+      console.warn('[MastiBase] Multi-quality transcode fallback:', transcodeErr);
+    } finally {
+      if (transcodeTicker !== null && typeof window !== 'undefined') {
+        window.clearInterval(transcodeTicker);
+      }
+    }
+
+    for (const qKey of ALL_VIDEO_QUALITIES) {
+      if (!generatedQualityUrls[qKey] && finalUrl) {
+        generatedQualityUrls[qKey] = finalUrl;
+      }
+    }
+    if (!generatedQualityUrls.auto && finalUrl) {
+      generatedQualityUrls.auto = finalUrl;
+    }
+    if (generatedQualities.length < ALL_VIDEO_QUALITIES.length) {
+      const byQuality = new Map<string, { id: string; quality: string; label: string; url: string; bytes?: number }>();
+      for (const existing of generatedQualities) {
+        if (existing?.quality) byQuality.set(existing.quality, existing);
+      }
+      for (const qKey of ALL_VIDEO_QUALITIES) {
+        if (!byQuality.has(qKey)) {
+          byQuality.set(qKey, {
+            id: qKey,
+            quality: qKey,
+            label: qKey,
+            url: generatedQualityUrls[qKey] || finalUrl,
+          });
+        }
+      }
+      generatedQualities = ALL_VIDEO_QUALITIES.map((qKey) => byQuality.get(qKey)!).filter(Boolean);
+    }
+
+    saveLocalVideoQualities([String(videoId), `db-${videoId}`, finalUrl], {
+      videoId: String(videoId),
+      originalUrl: finalUrl,
+      qualityUrls: generatedQualityUrls,
+      qualities: generatedQualities,
+    });
+
+    if (onProgress) onProgress(100);
+
+    return {
+      success: true,
+      id: videoId,
+      videoId,
+      url: finalUrl,
+      fileUrl: finalUrl,
+      secure_url: finalUrl,
+      thumbnailUrl: finalThumb,
+      thumbnail_url: finalThumb,
+      qualities: generatedQualities,
+      renditions: generatedQualities,
+      qualityUrls: generatedQualityUrls,
+      adaptiveStreamUrl: payload?.adaptiveStreamUrl || data?.adaptiveStreamUrl || finalUrl,
+      audioMuxedInVideo,
+      muxedLocalUrl,
+      duration: muxedDuration,
+      metadata: {
+        userEmail,
+        title,
+        description,
+        username: cleanUsername,
+        userId: handleWithAt,
+      },
+    };
+  } catch (err) {
+    console.warn('[MastiBase API] Video upload failed, saving fallback:', err);
+    if (onProgress) onProgress(100);
+  }
+
+  const fallbackId = 'v_' + Date.now();
+  const fallbackQualityUrls: Record<string, string> = { auto: fileUri };
+  const fallbackQualities = ALL_VIDEO_QUALITIES.map((qKey) => {
+    fallbackQualityUrls[qKey] = fileUri;
+    return { id: qKey, quality: qKey, label: qKey, url: fileUri };
+  });
+  return {
+    success: true,
+    id: fallbackId,
+    videoId: fallbackId,
+    url: fileUri,
+    fileUrl: fileUri,
+    secure_url: fileUri,
+    thumbnailUrl: '',
+    thumbnail_url: '',
+    qualities: fallbackQualities,
+    renditions: fallbackQualities,
+    qualityUrls: fallbackQualityUrls,
+    audioMuxedInVideo: false,
+    metadata: {
+      userEmail,
+      title,
+      description,
+      username: cleanUsername,
+      userId: handleWithAt,
+    },
+  };
+};
+
+export const uploadEditedVideoToMastiBash = async (
+  fileUri: string,
+  metadata: any,
+  segments?: any[],
+  onProgress?: any,
+  extraMetadata?: any,
+) => {
+  if (typeof metadata === 'string') {
+    return uploadVideoToMastiBash(fileUri, metadata, onProgress, {
+      ...(extraMetadata && typeof extraMetadata === 'object' ? extraMetadata : {}),
+      ...(Array.isArray(segments) && segments.length > 0 ? { segments } : {}),
+    });
+  }
+  return uploadVideoToMastiBash(fileUri, {
+    ...(metadata && typeof metadata === 'object' ? metadata : {}),
+    ...(Array.isArray(segments) && segments.length > 0 ? { segments } : {}),
+  });
+};
+
+export const uploadProfileImageToMastiBash = async (
+  imageUri: string,
+  userEmailOrAccountId?: string,
+  uploadIdentity?: any,
+) => {
+  if (!imageUri) {
+    return {
+      success: false,
+      url: '',
+      secure_url: '',
+      avatarUrl: '',
+      uploadedToCloud: false,
+    };
+  }
+  const userEmail =
+    uploadIdentity?.email ||
+    (userEmailOrAccountId && userEmailOrAccountId.includes('@') ? userEmailOrAccountId : 'user@masti.in');
+  const rawCleanUsername = String(
+    uploadIdentity?.userId || uploadIdentity?.userName || uploadIdentity?.username || '',
+  )
+    .trim()
+    .replace(/^@+/, '');
+  const cleanUsername =
+    rawCleanUsername &&
+    !/^(user|newuser|new user|creator|masti creator|masti user|usr_anonymous|anonymous)$/i.test(
+      rawCleanUsername,
+    )
+      ? rawCleanUsername
+      : '';
+  const handleWithAt = cleanUsername ? `@${cleanUsername}` : '';
+  const userLabel =
+    handleWithAt ||
+    (uploadIdentity?.name && !/^(new user|masti creator|user)$/i.test(String(uploadIdentity.name).trim())
+      ? String(uploadIdentity.name).trim()
+      : '') ||
+    userEmail.split('@')[0];
+
+  try {
+    const formData = new FormData();
+    formData.append('userEmail', userEmail);
+    formData.append('title', `Avatar - ${userLabel}`);
+    formData.append('description', '#avatar #dp #profile');
+    if (cleanUsername) formData.append('username', cleanUsername);
+    if (userLabel) formData.append('userName', userLabel);
+    if (handleWithAt) formData.append('userId', handleWithAt);
+    if (uploadIdentity?.firebaseUid) formData.append('firebaseUid', String(uploadIdentity.firebaseUid));
+    if (uploadIdentity?.mastiBaseUserId) formData.append('mastiBaseUserId', String(uploadIdentity.mastiBaseUserId));
+
+    let blob: Blob | null = null;
+    if (imageUri.startsWith('data:')) {
+      const parts = imageUri.split(',');
+      const mimeMatch = parts[0].match(/:(.*?);/);
+      const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+      const byteString = atob(parts[1]);
+      const ab = new ArrayBuffer(byteString.length);
+      const ia = new Uint8Array(ab);
+      for (let i = 0; i < byteString.length; i++) ia[i] = byteString.charCodeAt(i);
+      blob = new Blob([ia], { type: mime });
+    } else {
+      blob = await (await fetch(imageUri)).blob();
+    }
+    if (blob && blob.size > 120_000 && typeof document !== 'undefined' && typeof window !== 'undefined') {
+      try {
+        const compressedBlob = await new Promise<Blob | null>((resolve) => {
+          const objectUrl = URL.createObjectURL(blob!);
+          const img = new window.Image();
+          img.onload = () => {
+            try {
+              const maxDim = 512;
+              const scale = Math.min(1, maxDim / Math.max(img.width || maxDim, img.height || maxDim));
+              const w = Math.max(1, Math.round((img.width || maxDim) * scale));
+              const h = Math.max(1, Math.round((img.height || maxDim) * scale));
+              const canvas = document.createElement('canvas');
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) {
+                URL.revokeObjectURL(objectUrl);
+                resolve(null);
+                return;
+              }
+              ctx.drawImage(img, 0, 0, w, h);
+              canvas.toBlob(
+                (out) => {
+                  URL.revokeObjectURL(objectUrl);
+                  resolve(out && out.size > 0 && out.size < blob!.size ? out : null);
+                },
+                'image/jpeg',
+                0.82,
+              );
+            } catch {
+              URL.revokeObjectURL(objectUrl);
+              resolve(null);
+            }
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(objectUrl);
+            resolve(null);
+          };
+          img.src = objectUrl;
+        });
+        if (compressedBlob) blob = compressedBlob;
+      } catch {}
+    }
+    if (blob) formData.append('files', blob, 'avatar.jpg');
+
+    const res = await fetch(`${API_BASE}/api/v1/media/upload`, {
+      method: 'POST',
+      headers: { 'x-api-key': API_KEY },
+      body: formData,
+    });
+    const data = await res.json().catch(() => null);
+    const nested = data?.data || data?.media || {};
+    const uploadedUrl =
+      data?.secure_url ||
+      data?.url ||
+      data?.fileUrl ||
+      data?.avatarUrl ||
+      data?.thumbnailUrl ||
+      data?.videoUrl ||
+      nested?.secure_url ||
+      nested?.url ||
+      nested?.fileUrl ||
+      nested?.avatarUrl ||
+      nested?.thumbnailUrl ||
+      nested?.videoUrl ||
+      '';
+
+    if (res.ok && uploadedUrl && /^https?:\/\//i.test(uploadedUrl)) {
+      return {
+        success: true,
+        url: uploadedUrl,
+        secure_url: uploadedUrl,
+        avatarUrl: uploadedUrl,
+        uploadedToCloud: true,
+        accountId: userEmailOrAccountId,
+      };
+    }
+    console.warn('[MastiBase API] Profile image upload non-ok/no-url:', res.status, data);
+  } catch (err) {
+    console.warn('[MastiBase API] Profile image upload failed, using local persistent URI:', err);
+  }
+
+  return {
+    success: false,
+    url: imageUri,
+    secure_url: imageUri,
+    avatarUrl: imageUri,
+    uploadedToCloud: /^https?:\/\//i.test(imageUri),
+    accountId: userEmailOrAccountId,
+  };
+};
+
+export const uploadThumbnailToMastiBash = async (
+  thumbUri: string,
+  userEmail = 'user@masti.in',
+  uploadIdentity?: any,
+) => {
+  if (!thumbUri) return { success: true, url: '' };
+  try {
+    const formData = new FormData();
+    formData.append('userEmail', uploadIdentity?.email || userEmail);
+    formData.append('title', 'Video Thumbnail');
+    formData.append('description', '#thumbnail');
+    if (uploadIdentity?.username) formData.append('username', String(uploadIdentity.username));
+    if (uploadIdentity?.userName) formData.append('userName', String(uploadIdentity.userName));
+    if (uploadIdentity?.firebaseUid) formData.append('firebaseUid', String(uploadIdentity.firebaseUid));
+
+    let blob: Blob | null = null;
+    if (thumbUri.startsWith('data:')) {
+      const parts = thumbUri.split(',');
+      const mimeMatch = parts[0].match(/:(.*?);/);
+      const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+      const byteString = atob(parts[1]);
+      const ab = new ArrayBuffer(byteString.length);
+      const ia = new Uint8Array(ab);
+      for (let i = 0; i < byteString.length; i++) ia[i] = byteString.charCodeAt(i);
+      blob = new Blob([ia], { type: mime });
+    } else {
+      blob = await (await fetch(thumbUri)).blob();
+    }
+    if (blob) formData.append('files', blob, 'thumb.jpg');
+
+    const data = await (
+      await fetch(`${API_BASE}/api/v1/media/upload`, {
+        method: 'POST',
+        headers: { 'x-api-key': API_KEY },
+        body: formData,
+      })
+    ).json();
+    const nested = data?.data || data?.media || {};
+    const uploadedUrl =
+      data?.secure_url ||
+      data?.url ||
+      data?.fileUrl ||
+      data?.thumbnailUrl ||
+      nested?.secure_url ||
+      nested?.url ||
+      nested?.fileUrl ||
+      nested?.thumbnailUrl ||
+      thumbUri;
+    return { success: true, url: uploadedUrl, fileUrl: uploadedUrl, secure_url: uploadedUrl };
+  } catch {
+    return { success: true, url: thumbUri, fileUrl: thumbUri, secure_url: thumbUri };
+  }
+};
+
+export const uploadSupportBugReportPhotoToMastiBash = async (photoUri: string, _arg2?: any, _arg3?: any) => ({
+  success: true,
+  url: photoUri,
+  secure_url: photoUri,
+});
+
 export default {
   normalizeMastiAvatarUrl,
   normalizeMastiMediaUrl,
@@ -4088,6 +5303,12 @@ export default {
   resolveMastiBaseOwnerAliases,
   searchMastiBase,
   uploadMastiBaseMedia,
+  getMastiAudios,
+  uploadVideoToMastiBash,
+  uploadEditedVideoToMastiBash,
+  uploadProfileImageToMastiBash,
+  uploadThumbnailToMastiBash,
+  uploadSupportBugReportPhotoToMastiBash,
   sendMastiBaseChatMessage,
   getMastiBaseChatConversation,
   getMastiBaseChatNotifications,

@@ -34,6 +34,7 @@ export const Video = forwardRef<any, any>((props, ref) => {
   const uri = typeof props.source === 'string' ? props.source : props.source?.uri;
   const fixingInfinityDurRef = useRef(false);
   const unmountedRef = useRef(false);
+  const autoMutedByPolicyRef = useRef(false);
   const statusCallbackRef = useRef(props.onPlaybackStatusUpdate);
   statusCallbackRef.current = props.onPlaybackStatusUpdate;
 
@@ -58,15 +59,55 @@ export const Video = forwardRef<any, any>((props, ref) => {
     }
   }, [uri]);
 
+  // Global user gesture listener: if autoplay policy forced muted playback,
+  // unmute as soon as user touches or clicks anywhere on the screen!
+  useEffect(() => {
+    const tryUnmute = () => {
+      const el = videoElRef.current;
+      if (!el || unmountedRef.current) return;
+      if (autoMutedByPolicyRef.current && !props.isMuted && props.shouldPlay) {
+        autoMutedByPolicyRef.current = false;
+        el.muted = false;
+        if (typeof props.volume === 'number') {
+          el.volume = Math.max(0, Math.min(1, props.volume));
+        } else {
+          el.volume = 1;
+        }
+        el.play().catch(() => {});
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('click', tryUnmute, { capture: true, passive: true });
+      window.addEventListener('touchstart', tryUnmute, { capture: true, passive: true });
+      window.addEventListener('pointerdown', tryUnmute, { capture: true, passive: true });
+      return () => {
+        window.removeEventListener('click', tryUnmute, { capture: true });
+        window.removeEventListener('touchstart', tryUnmute, { capture: true });
+        window.removeEventListener('pointerdown', tryUnmute, { capture: true });
+      };
+    }
+  }, [props.isMuted, props.shouldPlay, props.volume]);
+
   useImperativeHandle(ref, () => ({
     playAsync: async () => {
       const el = videoElRef.current;
       if (!el) return;
+      if (!props.isMuted) {
+        el.muted = false;
+        if (typeof props.volume === 'number') {
+          el.volume = Math.max(0, Math.min(1, props.volume));
+        } else {
+          el.volume = 1;
+        }
+        autoMutedByPolicyRef.current = false;
+      }
       try {
         await el.play();
       } catch {
         const el2 = videoElRef.current;
-        if (el2 && !el2.muted) {
+        if (el2 && !props.isMuted) {
+          autoMutedByPolicyRef.current = true;
           el2.muted = true;
           try {
             await el2.play();
@@ -93,7 +134,22 @@ export const Video = forwardRef<any, any>((props, ref) => {
       } catch {}
     },
     setIsMutedAsync: async (muted: boolean) => {
-      if (videoElRef.current) videoElRef.current.muted = muted;
+      if (videoElRef.current) {
+        videoElRef.current.muted = muted;
+        if (!muted) {
+          autoMutedByPolicyRef.current = false;
+        }
+      }
+    },
+    setVolumeAsync: async (volume: number) => {
+      if (videoElRef.current) {
+        const vol = Math.max(0, Math.min(1, Number(volume) || 0));
+        videoElRef.current.volume = vol;
+        if (vol > 0 && !props.isMuted) {
+          videoElRef.current.muted = false;
+          autoMutedByPolicyRef.current = false;
+        }
+      }
     },
     setRateAsync: async (rate: number) => {
       if (videoElRef.current && Number.isFinite(rate) && rate > 0) {
@@ -126,10 +182,21 @@ export const Video = forwardRef<any, any>((props, ref) => {
     const el = videoElRef.current;
     if (!el) return;
     if (props.shouldPlay) {
+      if (!props.isMuted) {
+        el.muted = false;
+        if (typeof props.volume === 'number') {
+          el.volume = Math.max(0, Math.min(1, props.volume));
+        } else {
+          el.volume = 1;
+        }
+      } else {
+        el.muted = true;
+      }
       const p = el.play();
       if (p !== undefined) {
         p.catch(() => {
-          if (!el.muted) {
+          if (!props.isMuted) {
+            autoMutedByPolicyRef.current = true;
             el.muted = true;
             el.play().catch(() => {});
           }
@@ -138,7 +205,7 @@ export const Video = forwardRef<any, any>((props, ref) => {
     } else {
       el.pause();
     }
-  }, [props.shouldPlay, uri]);
+  }, [props.shouldPlay, uri, props.isMuted, props.volume]);
 
   useEffect(() => {
     return () => {
@@ -154,14 +221,23 @@ export const Video = forwardRef<any, any>((props, ref) => {
   }, []);
 
   useEffect(() => {
-    if (videoElRef.current) videoElRef.current.muted = !!props.isMuted;
+    if (videoElRef.current) {
+      videoElRef.current.muted = !!props.isMuted;
+      if (!props.isMuted) {
+        autoMutedByPolicyRef.current = false;
+      }
+    }
   }, [props.isMuted]);
 
   useEffect(() => {
     if (videoElRef.current && typeof props.volume === 'number') {
-      videoElRef.current.volume = Math.max(0, Math.min(1, props.volume));
+      const vol = Math.max(0, Math.min(1, props.volume));
+      videoElRef.current.volume = vol;
+      if (vol > 0 && !props.isMuted && videoElRef.current.muted && !autoMutedByPolicyRef.current) {
+        videoElRef.current.muted = false;
+      }
     }
-  }, [props.volume]);
+  }, [props.volume, props.isMuted]);
 
   useEffect(() => {
     const el = videoElRef.current;
@@ -369,6 +445,10 @@ export class LegacyAudioSound {
   audio: HTMLAudioElement | null = null;
   onUpdate: ((status: any) => void) | null = null;
   pendingSeekSec: number | null = null;
+  pendingPlayOnInteraction = false;
+  targetMuted = false;
+  targetVolume = 1;
+  userInteractionCleanup: (() => void) | null = null;
 
   constructor(uri?: string) {
     if (uri && typeof window !== 'undefined') {
@@ -419,11 +499,28 @@ export class LegacyAudioSound {
       });
       el.addEventListener('timeupdate', () => emitStatus(false));
       el.addEventListener('ended', () => emitStatus(true));
+
+      const onInteraction = () => {
+        if (this.pendingPlayOnInteraction && this.audio && this.audio.paused) {
+          this.pendingPlayOnInteraction = false;
+          this.playAsync().catch(() => {});
+        }
+      };
+      window.addEventListener('click', onInteraction, { capture: true, passive: true });
+      window.addEventListener('touchstart', onInteraction, { capture: true, passive: true });
+      window.addEventListener('pointerdown', onInteraction, { capture: true, passive: true });
+      this.userInteractionCleanup = () => {
+        window.removeEventListener('click', onInteraction, { capture: true });
+        window.removeEventListener('touchstart', onInteraction, { capture: true });
+        window.removeEventListener('pointerdown', onInteraction, { capture: true });
+      };
     }
   }
 
   async playAsync() {
     if (!this.audio) return;
+    this.audio.muted = this.targetMuted;
+    this.audio.volume = this.targetVolume;
     if (this.pendingSeekSec !== null && this.audio.readyState >= 1) {
       const target = this.pendingSeekSec;
       try {
@@ -433,14 +530,19 @@ export class LegacyAudioSound {
     }
     try {
       await this.audio.play();
-    } catch {}
+      this.pendingPlayOnInteraction = false;
+    } catch {
+      this.pendingPlayOnInteraction = true;
+    }
   }
 
   async pauseAsync() {
+    this.pendingPlayOnInteraction = false;
     this.audio?.pause();
   }
 
   async stopAsync() {
+    this.pendingPlayOnInteraction = false;
     if (this.audio) {
       this.audio.pause();
       this.pendingSeekSec = null;
@@ -451,6 +553,11 @@ export class LegacyAudioSound {
   }
 
   async unloadAsync() {
+    this.pendingPlayOnInteraction = false;
+    if (this.userInteractionCleanup) {
+      this.userInteractionCleanup();
+      this.userInteractionCleanup = null;
+    }
     if (this.audio) {
       this.audio.pause();
       this.audio.src = '';

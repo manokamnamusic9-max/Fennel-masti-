@@ -155,12 +155,24 @@ export async function syncUserWithMastiBase(firebaseUser: any) {
     try {
       if (uid) {
         const raw = localStorage.getItem(`@masti_profile_${uid}`);
-        if (raw) storedProfile = JSON.parse(raw) || {};
+        if (raw) {
+          const parsedProfile = JSON.parse(raw) || {};
+          if (!parsedProfile.accountId || parsedProfile.accountId === uid) {
+            storedProfile = parsedProfile;
+          }
+        }
         const rawCore = localStorage.getItem(`@masti_profile_core_${uid}`);
-        if (rawCore) storedCore = JSON.parse(rawCore) || {};
+        if (rawCore) {
+          const parsedCore = JSON.parse(rawCore) || {};
+          if (!parsedCore.accountId || parsedCore.accountId === uid) {
+            storedCore = parsedCore;
+          }
+        }
         savedDp = localStorage.getItem(`@masti_profile_dp_${uid}`) || '';
+        if (!savedDp && localStorage.getItem('@masti_last_dp_uid') === uid) {
+          savedDp = localStorage.getItem('@masti_saved_profile_dp') || '';
+        }
       }
-      if (!savedDp) savedDp = localStorage.getItem('@masti_saved_profile_dp') || '';
     } catch {}
 
     const isMasterAdmin = isMasterCreatorAdminIdentity(
@@ -477,6 +489,11 @@ const persistSessionSnapshot = (appUser: any) => {
     try {
       localStorage.removeItem(EXPLICIT_LOGOUT_KEY);
       localStorage.removeItem('@masti_just_logged_out');
+      const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+      if (lastDpUid && lastDpUid !== appUser.uid) {
+        localStorage.removeItem('@masti_saved_profile_dp');
+        localStorage.removeItem('@masti_last_dp_uid');
+      }
       localStorage.setItem('@masti_current_user', json);
       localStorage.setItem(PERSISTENT_SESSION_KEY, json);
     } catch {}
@@ -589,6 +606,7 @@ const clearPersistentSessionSnapshot = () => {
     localStorage.removeItem('@masti_current_user');
     localStorage.removeItem(PERSISTENT_SESSION_KEY);
     localStorage.removeItem('@masti_saved_profile_dp');
+    localStorage.removeItem('@masti_last_dp_uid');
   } catch {}
   try {
     sessionStorage.removeItem(PERSISTENT_SESSION_KEY);
@@ -785,10 +803,12 @@ export const signOutUser = async () => {
       const core = coreRaw ? JSON.parse(coreRaw) : {};
       const prof = profRaw ? JSON.parse(profRaw) : {};
       const dp =
-        localStorage.getItem(`@masti_profile_dp_${uid}`) ||
+        (uid ? localStorage.getItem(`@masti_profile_dp_${uid}`) : '') ||
         core?.profileImage ||
         prof?.profileImage ||
-        localStorage.getItem('@masti_saved_profile_dp') ||
+        (uid && localStorage.getItem('@masti_last_dp_uid') === uid
+          ? localStorage.getItem('@masti_saved_profile_dp') || ''
+          : '') ||
         '';
       saveMasterAdminPermanentProfile({
         bio: core?.bio || prof?.bio || MASTER_CREATOR_ADMIN_BIO,
@@ -830,18 +850,36 @@ export const loadOrCreateUserProfile = async (accountIdOrUser: any, savedData?: 
     typeof accountIdOrUser === 'string'
       ? accountIdOrUser
       : accountIdOrUser?.uid || accountIdOrUser?.id || 'creator_account';
-  const userObj = typeof accountIdOrUser === 'object' && accountIdOrUser !== null ? accountIdOrUser : currentUser || {};
+  const rawUserObj =
+    typeof accountIdOrUser === 'object' && accountIdOrUser !== null
+      ? accountIdOrUser
+      : currentUser;
+  const userObj =
+    rawUserObj && (!rawUserObj.uid || rawUserObj.uid === uid) ? rawUserObj : {};
   let storedUser: any = {};
   let storedCore: any = {};
   let storedAccountDp = '';
   let savedGlobalDp = '';
   try {
     const raw = localStorage.getItem(`@masti_profile_${uid}`);
-    if (raw) storedUser = JSON.parse(raw);
+    if (raw) {
+      const parsedUser = JSON.parse(raw);
+      if (parsedUser && (!parsedUser.accountId || parsedUser.accountId === uid)) {
+        storedUser = parsedUser;
+      }
+    }
     const rawCore = localStorage.getItem(`@masti_profile_core_${uid}`);
-    if (rawCore) storedCore = JSON.parse(rawCore);
+    if (rawCore) {
+      const parsedCore = JSON.parse(rawCore);
+      if (parsedCore && (!parsedCore.accountId || parsedCore.accountId === uid)) {
+        storedCore = parsedCore;
+      }
+    }
     storedAccountDp = localStorage.getItem(`@masti_profile_dp_${uid}`) || '';
-    savedGlobalDp = localStorage.getItem('@masti_saved_profile_dp') || '';
+    const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+    savedGlobalDp = uid && lastDpUid === uid
+      ? localStorage.getItem('@masti_saved_profile_dp') || ''
+      : '';
   } catch {}
 
   const isMasterAdmin = isMasterCreatorAdminIdentity(

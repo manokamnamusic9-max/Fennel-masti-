@@ -64,9 +64,15 @@ import MarqueeSongTitle from '../components/MarqueeSongTitle';
 import { useSuccessToast } from '../components/SuccessToastProvider';
 import { appAuth, completeGoogleRedirectSignIn, isGoogleRedirectPending, onAuthStateChanged, updatePersistedSessionProfile, waitForAuthReady } from '../lib/auth';
 import { db, collection, addDoc, onSnapshot, query, orderBy, serverTimestamp, where, doc, updateDoc, setDoc, arrayUnion, writeBatch, getDocs, getDoc, runTransaction, deleteDoc } from '../lib/localStore';
-import { getMastiAudios, uploadEditedVideoToMastiBash, uploadProfileImageToMastiBash, uploadThumbnailToMastiBash, uploadVideoToMastiBash } from '../lib/mastiBash';
 import {
+  getMastiAudios,
+  uploadEditedVideoToMastiBash,
+  uploadProfileImageToMastiBash,
+  uploadThumbnailToMastiBash,
+  uploadVideoToMastiBash,
   commentOnMastiBaseVideo,
+  deduplicateComments,
+  formatCommentTime,
   checkMastiBaseReachable,
   deleteMastiBaseVideo,
   getMastiBaseFeed,
@@ -129,6 +135,7 @@ import {
 } from '../lib/videoLinkCta';
 import {
   fetchServerFollows,
+  type FollowTombstonePair,
   hydrateFollowsIntoLocalStore,
   markRecentLocalFollow,
   migrateFollowOwnerIdentity,
@@ -339,8 +346,33 @@ const PROFILE_CORE_BOOLEAN_FIELDS = ['isVerified', 'profileImageSyncPending'];
 const profileCoreStorageKey = (accountId: string) =>
   `${PROFILE_CORE_STORAGE_PREFIX}${accountId}`;
 
-const publicProfileAvatarIdentity = (value: unknown) =>
-  String(value ?? '').trim().replace(/^@+/, '').toLowerCase();
+const PUBLIC_AVATAR_PLACEHOLDER_KEYS = new Set([
+  'user',
+  'newuser',
+  'new user',
+  'creator',
+  'masti creator',
+  'masticreator',
+  'masti user',
+  'masti_user',
+  'mastiuser',
+  'usr_anonymous',
+  'anonymous',
+  'local_creator',
+  'local_user',
+  'guest',
+  'unknown',
+  'you',
+  'all',
+]);
+
+const publicProfileAvatarIdentity = (value: unknown) => {
+  const clean = String(value ?? '').trim().replace(/^@+/, '').toLowerCase();
+  if (!clean || PUBLIC_AVATAR_PLACEHOLDER_KEYS.has(clean) || /^usr_anonymous\b/.test(clean)) {
+    return '';
+  }
+  return clean;
+};
 
 const readPublicProfileAvatarCache = async (): Promise<Record<string, string>> => {
   try {
@@ -2041,7 +2073,7 @@ const BottomNav = ({ activeScreen, handleHomePress, setShowFriends, setShowInbox
             const perAcc = currentUid ? localStorage.getItem(`@masti_profile_dp_${currentUid}`) : null;
             const cleanPerAcc = perAcc && !/dicebear|bottts|robohash/i.test(perAcc) ? perAcc : '';
             const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
-            const s = (currentUid && (!lastDpUid || lastDpUid === currentUid))
+            const s = (currentUid && lastDpUid === currentUid)
               ? localStorage.getItem('@masti_saved_profile_dp')
               : null;
             const cleanGlobal = s && !/dicebear|bottts|robohash/i.test(s) ? s : '';
@@ -3443,6 +3475,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const [ownFollowingRecords, setOwnFollowingRecords] = useState<any[]>([]);
   const [hydratedFollowModalUsers, setHydratedFollowModalUsers] = useState<Record<string, any>>({});
   const authoritativeServerFollowingKeysRef = useRef<Set<string> | null>(null);
+  const serverUnfollowsRef = useRef<FollowTombstonePair[]>([]);
   const refreshOwnFollowsRef = useRef<() => Promise<void>>(async () => {});
   const refreshFriendActivityRef = useRef<() => Promise<void>>(async () => {});
   const refreshSelectedPublicProfileRef = useRef<() => Promise<void>>(async () => {});
@@ -3525,38 +3558,46 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     };
   }, []);
 
+  const likeStorageHydratedRef = useRef(false);
+
   // ── Persist likedVideos & savedVideos & drafts — per-user keys (Instagram style) ──
   useEffect(() => {
-    const uid = appAuth.currentUser?.email?.toLowerCase() ||
+    if (!likeStorageHydratedRef.current) return;
+    const uid = appAuth.currentUser?.email?.trim().toLowerCase() ||
                 appAuth.currentUser?.uid ||
                 hydratedProfileUidRef.current ||
                 'guest';
     AsyncStorage.setItem(`@masti_liked_videos_${uid}`, JSON.stringify(likedVideos)).catch(() => {});
     try {
       localStorage.setItem(`@masti_liked_videos_${uid}`, JSON.stringify(likedVideos));
-      localStorage.setItem('@masti_liked_videos_global', JSON.stringify(likedVideos));
+      if (uid === 'guest') {
+        localStorage.setItem('@masti_liked_videos_global', JSON.stringify(likedVideos));
+      }
     } catch {}
   }, [likedVideos]);
 
   useEffect(() => {
-    const uid = appAuth.currentUser?.email?.toLowerCase() ||
+    if (!likeStorageHydratedRef.current) return;
+    const uid = appAuth.currentUser?.email?.trim().toLowerCase() ||
                 appAuth.currentUser?.uid ||
                 hydratedProfileUidRef.current ||
                 'guest';
     AsyncStorage.setItem(`@masti_saved_videos_${uid}`, JSON.stringify(savedVideos)).catch(() => {});
     try {
       localStorage.setItem(`@masti_saved_videos_${uid}`, JSON.stringify(savedVideos));
-      localStorage.setItem('@masti_saved_videos_global', JSON.stringify(savedVideos));
+      if (uid === 'guest') {
+        localStorage.setItem('@masti_saved_videos_global', JSON.stringify(savedVideos));
+      }
     } catch {}
   }, [savedVideos]);
 
   useEffect(() => {
     try {
-      const uid = appAuth.currentUser?.email?.toLowerCase() ||
+      const uid = appAuth.currentUser?.email?.trim().toLowerCase() ||
                   appAuth.currentUser?.uid ||
                   'guest';
       const storedLikes = localStorage.getItem(`@masti_liked_videos_${uid}`) ||
-                          localStorage.getItem('@masti_liked_videos_global');
+                          (uid === 'guest' ? localStorage.getItem('@masti_liked_videos_global') : null);
       if (storedLikes) {
         const parsed = JSON.parse(storedLikes);
         if (parsed && typeof parsed === 'object') {
@@ -3564,7 +3605,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         }
       }
       const storedSaves = localStorage.getItem(`@masti_saved_videos_${uid}`) ||
-                          localStorage.getItem('@masti_saved_videos_global');
+                          (uid === 'guest' ? localStorage.getItem('@masti_saved_videos_global') : null);
       if (storedSaves) {
         const parsed = JSON.parse(storedSaves);
         if (parsed && typeof parsed === 'object') {
@@ -3581,6 +3622,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         }
       }
     } catch {}
+    likeStorageHydratedRef.current = true;
   }, []);
 
   useEffect(() => {
@@ -3632,7 +3674,137 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const [shareSearchQuery, setShareSearchQuery] = useState('');
   const [videoComments, setVideoComments] = useState<Record<string, any[]>>({});
   const [commentText, setCommentText] = useState('');
+  const isSubmittingCommentRef = useRef(false);
+  const commentsLoadedFromServerRef = useRef<Record<string, boolean>>({});
+  const commentAuthorAvatarMapRef = useRef<Map<string, string>>(new Map());
+
+  const resolveCommentAvatar = useCallback((item: any): string => {
+    if (!item || typeof item !== 'object') return '';
+    if (isMasterCreatorAdminRecord(item)) {
+      return resolveMasterAdminAvatar(
+        item.profilePic,
+        item.userAvatar,
+        item.avatar,
+        item.profileImage,
+        item.avatarUrl,
+      );
+    }
+
+    const lookupKeys = [
+      item.userId,
+      item.email,
+      item.userEmail,
+      item.username,
+      item.userName,
+      item.name,
+      item.displayName,
+      item.user?.id,
+      item.user?.email,
+      item.user?.username,
+      item.authUid,
+      item.accountId,
+    ]
+      .filter(Boolean)
+      .map((v) => String(v).trim().replace(/^@+/, '').toLowerCase());
+
+    // 1. Current logged-in user check (always show latest DP)
+    const curUser = appAuth.currentUser;
+    const myCurrentKeys = [
+      curUser?.email,
+      curUser?.uid,
+      currentIdentityRef.current?.mastiBaseUserId,
+      currentIdentityRef.current?.userId,
+    ]
+      .filter(Boolean)
+      .map((v) => String(v).trim().replace(/^@+/, '').toLowerCase());
+
+    if (lookupKeys.some((k) => myCurrentKeys.includes(k) || (k.includes('@') && myCurrentKeys.includes(k.split('@')[0])))) {
+      const savedOwn =
+        (curUser?.uid ? localStorage.getItem(`@masti_profile_dp_${curUser.uid}`) : null) ||
+        (curUser?.email ? localStorage.getItem(`@masti_profile_dp_${curUser.email.toLowerCase()}`) : null) ||
+        localStorage.getItem('@masti_saved_profile_dp') ||
+        curUser?.photoURL ||
+        '';
+      const cleanOwn = normalizeMastiAvatarUrl(savedOwn);
+      if (cleanOwn && !cleanOwn.includes('IMG_20261104_231552_36f534da')) {
+        return cleanOwn;
+      }
+    }
+
+    // 2. Check author avatar map (dynamically updated when profiles or directory change)
+    for (const k of lookupKeys) {
+      const hit = commentAuthorAvatarMapRef.current.get(k);
+      if (hit && !hit.includes('IMG_20261104_231552_36f534da')) return hit;
+      if (k.includes('@')) {
+        const prefixHit = commentAuthorAvatarMapRef.current.get(k.split('@')[0]);
+        if (prefixHit && !prefixHit.includes('IMG_20261104_231552_36f534da')) return prefixHit;
+      }
+    }
+
+    // 3. Check localStorage for author's latest saved DP
+    for (const k of lookupKeys) {
+      try {
+        const localHit = localStorage.getItem(`@masti_profile_dp_${k}`);
+        if (localHit) {
+          const cleanLocal = normalizeMastiAvatarUrl(localHit);
+          if (cleanLocal && !cleanLocal.includes('IMG_20261104_231552_36f534da')) return cleanLocal;
+        }
+      } catch {}
+    }
+
+    // 4. Fall back to snapshot avatar stored with comment
+    const raw =
+      item.profilePic ||
+      item.userAvatar ||
+      item.avatar ||
+      item.profileImage ||
+      item.avatarUrl ||
+      item.photoURL ||
+      item.user?.profileImage ||
+      item.user?.avatar ||
+      item.user?.userAvatar ||
+      item.user?.avatarUrl ||
+      item.profile?.avatarUrl ||
+      item.profile?.profileImage ||
+      '';
+    if (typeof raw === 'string') {
+      const clean = normalizeMastiAvatarUrl(raw.trim());
+      if (clean && !clean.includes('IMG_20261104_231552_36f534da')) return clean;
+    }
+
+    return '';
+  }, []);
+
+  const resolveCommentDisplayName = useCallback((item: any): string => {
+    if (!item || typeof item !== 'object') return 'Masti User';
+    if (isMasterCreatorAdminRecord(item)) return MASTER_CREATOR_ADMIN_DISPLAY_NAME;
+    const raw =
+      item.userName ||
+      item.username ||
+      item.name ||
+      item.displayName ||
+      item.user?.name ||
+      item.user?.username ||
+      (item.userId && !String(item.userId).includes('@') ? item.userId : '') ||
+      item.userId?.split?.('@')?.[0] ||
+      '';
+    const clean = String(raw).trim().replace(/^@+/, '');
+    return clean || 'Masti User';
+  }, []);
+
+  const resolveCommentText = useCallback((item: any): string => {
+    if (!item || typeof item !== 'object') return '';
+    const raw = item.comment || item.text || item.message || item.content || '';
+    return String(raw).trim();
+  }, []);
   const [liveLikeCounts, setLiveLikeCounts] = useState<Record<string, number>>({});
+  const likedVideosRef = useRef<Record<string, boolean>>(likedVideos);
+  likedVideosRef.current = likedVideos;
+  const liveLikeCountsRef = useRef<Record<string, number>>(liveLikeCounts);
+  liveLikeCountsRef.current = liveLikeCounts;
+  const likeInFlightRef = useRef<Record<string, boolean>>({});
+  const pendingDesiredLikeRef = useRef<Record<string, boolean | undefined>>({});
+  const recentlyLikedAtRef = useRef<Record<string, number>>({});
   const [viewCounts, setViewCounts] = useState<Record<string, number>>({});
   const [shareCounts, setShareCounts] = useState<Record<string, number>>({});
   const [saveCounts, setSaveCounts] = useState<Record<string, number>>({});
@@ -3640,6 +3812,154 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   const [currentVideoItem, setCurrentVideoItem] = useState<any>(null);
   const interactionStorageLoadedRef = useRef(false);
   const viewedVideoIdsRef = useRef<Record<string, boolean>>({});
+
+  const getLikeActorId = useCallback(() => {
+    return (
+      appAuth.currentUser?.email?.trim().toLowerCase() ||
+      appAuth.currentUser?.uid ||
+      currentIdentityRef.current?.mastiBaseUserId ||
+      currentIdentityRef.current?.userId ||
+      'guest'
+    );
+  }, []);
+
+  const getLikeIdAliases = useCallback((rawId: any): string[] => {
+    const str = String(rawId ?? '').trim();
+    if (!str) return [];
+    const clean = str.replace(/^db-/, '');
+    return Array.from(new Set([str, clean, clean ? `db-${clean}` : ''].filter(Boolean)));
+  }, []);
+
+  const resolveVideoLikedState = useCallback(
+    (item: any, likedMap: Record<string, boolean> = likedVideosRef.current) => {
+      if (!item?.id) return false;
+      const aliases = getLikeIdAliases(item.id);
+      for (const k of aliases) {
+        if (typeof likedMap[k] === 'boolean') return likedMap[k];
+      }
+      const actorId = getLikeActorId();
+      const userSocial = getUserSocialCache(actorId);
+      for (const k of aliases) {
+        if (typeof userSocial.liked?.[k] === 'boolean') return userSocial.liked[k];
+      }
+      if (typeof item.social?.isLiked === 'boolean') return item.social.isLiked;
+      if (typeof item.isLiked === 'boolean') return item.isLiked;
+      return false;
+    },
+    [getLikeActorId, getLikeIdAliases],
+  );
+
+  const resolveVideoLikeCount = useCallback(
+    (item: any, countsMap: Record<string, number> = liveLikeCountsRef.current) => {
+      if (!item?.id) return 0;
+      const aliases = getLikeIdAliases(item.id);
+      for (const k of aliases) {
+        const c = mastiBaseCount(countsMap[k]);
+        if (c !== undefined && c > 0) return c;
+      }
+      const remoteL = mastiBaseCount(item.social?.likes ?? item.likesCount ?? item.likes) ?? 0;
+      try {
+        const rawLikes = localStorage.getItem('@masti_public_video_likes');
+        if (rawLikes) {
+          const parsed = JSON.parse(rawLikes);
+          if (parsed && typeof parsed === 'object') {
+            for (const k of aliases) {
+              const val = mastiBaseCount(parsed[k]);
+              if (val !== undefined && val > 0) return Math.max(val, remoteL);
+            }
+          }
+        }
+      } catch {}
+      return remoteL;
+    },
+    [getLikeIdAliases],
+  );
+
+  const resolveVideoCommentList = useCallback(
+    (videoId: any, commentsMap: Record<string, any[]> = videoComments) => {
+      const aliases = getLikeIdAliases(videoId);
+      for (const k of aliases) {
+        if (Array.isArray(commentsMap[k])) return deduplicateComments(commentsMap[k]);
+      }
+      return [];
+    },
+    [getLikeIdAliases, videoComments],
+  );
+
+  const resolveVideoCommentCount = useCallback(
+    (item: any, commentsMap: Record<string, any[]> = videoComments) => {
+      if (!item?.id) return 0;
+      const aliases = getLikeIdAliases(item.id);
+      let localLen = 0;
+      for (const k of aliases) {
+        if (Array.isArray(commentsMap[k]) && commentsMap[k].length > 0) {
+          localLen = deduplicateComments(commentsMap[k]).length;
+          break;
+        }
+      }
+      if (localLen > 0) return localLen;
+      const remoteC = mastiBaseCount(item.social?.comments ?? item.commentsCount ?? item.comments) ?? 0;
+      try {
+        const cleanId = String(item.id).replace(/^db-/, '');
+        const raw = localStorage.getItem(`@masti_comments_${cleanId}`);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            return Math.max(parsed.length, remoteC);
+          }
+        }
+      } catch {}
+      return remoteC;
+    },
+    [getLikeIdAliases, videoComments],
+  );
+
+  const resolveVideoSaveCount = useCallback(
+    (item: any, countsMap: Record<string, number> = saveCounts) => {
+      if (!item?.id) return 0;
+      const aliases = getLikeIdAliases(item.id);
+      for (const k of aliases) {
+        const c = mastiBaseCount(countsMap[k]);
+        if (c !== undefined) return c;
+      }
+      return mastiBaseCount(item.social?.saves ?? item.savesCount ?? item.saves) ?? 0;
+    },
+    [getLikeIdAliases, saveCounts],
+  );
+
+  const resolveVideoShareCount = useCallback(
+    (item: any, countsMap: Record<string, number> = shareCounts) => {
+      if (!item?.id) return 0;
+      const aliases = getLikeIdAliases(item.id);
+      for (const k of aliases) {
+        const c = mastiBaseCount(countsMap[k]);
+        if (c !== undefined) return c;
+      }
+      return mastiBaseCount(item.social?.shares ?? item.sharesCount ?? item.shares) ?? 0;
+    },
+    [getLikeIdAliases, shareCounts],
+  );
+
+  const resolveVideoSavedState = useCallback(
+    (item: any, savedMap: Record<string, boolean> = savedVideos) => {
+      if (!item?.id) return false;
+      const aliases = getLikeIdAliases(item.id);
+      for (const k of aliases) {
+        if (typeof savedMap[k] === 'boolean') return savedMap[k];
+      }
+      const actorId = getLikeActorId();
+      const userSocial = getUserSocialCache(actorId);
+      for (const k of aliases) {
+        if (typeof userSocial.saved?.[k] === 'boolean') return userSocial.saved[k];
+      }
+      if (typeof item.social?.isBookmarked === 'boolean') return item.social.isBookmarked;
+      if (typeof item.social?.isSaved === 'boolean') return item.social.isSaved;
+      if (typeof item.isSaved === 'boolean') return item.isSaved;
+      if (typeof item.isBookmarked === 'boolean') return item.isBookmarked;
+      return false;
+    },
+    [getLikeActorId, getLikeIdAliases, savedVideos],
+  );
 
   // Interaction data is kept in a live local document per video. The
   // sanitized id prevents a video id from accidentally creating nested paths.
@@ -3687,7 +4007,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
           const data = interactionSnapshot.data() as any;
           const videoId = data.videoId || interactionSnapshot.id.replace(/^video_/, '');
           if (Array.isArray(data.comments)) {
-            commentUpdates[videoId] = data.comments;
+            commentUpdates[videoId] = deduplicateComments(data.comments);
             hasCommentUpdates = true;
           }
           if (typeof data.viewCount === 'number') {
@@ -3728,46 +4048,79 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   }, []);
 
   const appendVideoCommentLive = useCallback(async (videoId: any, comment: any) => {
+    const aliases = getLikeIdAliases(videoId);
     const interactionRef = doc(db, 'videoInteractions', interactionDocId(videoId));
     await runTransaction(db, async (transaction) => {
       const snapshot = await transaction.get(interactionRef);
       const data = snapshot.exists() ? snapshot.data() as any : {};
-      const comments = Array.isArray(data.comments)
-        ? data.comments
-        : (videoComments[videoId] || []);
+      let existingComments: any[] = [];
+      for (const k of aliases) {
+        if (Array.isArray(data.comments)) {
+          existingComments = data.comments;
+          break;
+        }
+        if (Array.isArray(videoComments[k])) {
+          existingComments = videoComments[k];
+          break;
+        }
+      }
+      const comments = deduplicateComments([...existingComments, comment]);
       transaction.set(interactionRef, {
         videoId: String(videoId),
-        comments: [...comments, comment],
-        shareCount: typeof data.shareCount === 'number' ? data.shareCount : (shareCounts[videoId] || 0),
-        saveCount: typeof data.saveCount === 'number' ? data.saveCount : (saveCounts[videoId] || 0),
+        comments,
+        shareCount: typeof data.shareCount === 'number' ? data.shareCount : resolveVideoShareCount({ id: videoId }, shareCounts),
+        saveCount: typeof data.saveCount === 'number' ? data.saveCount : resolveVideoSaveCount({ id: videoId }, saveCounts),
         updatedAt: serverTimestamp(),
       }, { merge: true });
     });
-  }, [interactionDocId, saveCounts, shareCounts, videoComments]);
+    setVideoComments(prev => {
+      const next = { ...prev };
+      const currentList = resolveVideoCommentList(videoId, prev);
+      const updatedList = deduplicateComments([...currentList, comment]);
+      aliases.forEach((k) => { next[k] = updatedList; });
+      return next;
+    });
+  }, [getLikeIdAliases, interactionDocId, saveCounts, shareCounts, videoComments, resolveVideoShareCount, resolveVideoSaveCount, resolveVideoCommentList]);
 
   const incrementShareLive = useCallback(async (videoId: any, authoritativeCount?: number) => {
+    const aliases = getLikeIdAliases(videoId);
     const interactionRef = doc(db, 'videoInteractions', interactionDocId(videoId));
-    let nextCount = (shareCounts[videoId] || 0) + 1;
+    let baseCount = 0;
+    for (const k of aliases) {
+      if (shareCounts[k] !== undefined) {
+        baseCount = shareCounts[k];
+        break;
+      }
+    }
+    let nextCount = baseCount + 1;
     const remoteCount = mastiBaseCount(authoritativeCount);
     if (remoteCount !== undefined) {
       nextCount = remoteCount;
-      setShareCounts(prev => ({ ...prev, [videoId]: nextCount }));
     }
+    setShareCounts(prev => {
+      const next = { ...prev };
+      aliases.forEach((k) => { next[k] = nextCount; });
+      return next;
+    });
     await runTransaction(db, async (transaction) => {
       const snapshot = await transaction.get(interactionRef);
       const data = snapshot.exists() ? snapshot.data() as any : {};
       nextCount = remoteCount ?? (
-        (typeof data.shareCount === 'number' ? data.shareCount : (shareCounts[videoId] || 0)) + 1
+        (typeof data.shareCount === 'number' ? data.shareCount : baseCount) + 1
       );
       transaction.set(interactionRef, {
         videoId: String(videoId),
         shareCount: nextCount,
-        saveCount: typeof data.saveCount === 'number' ? data.saveCount : (saveCounts[videoId] || 0),
+        saveCount: typeof data.saveCount === 'number' ? data.saveCount : resolveVideoSaveCount({ id: videoId }, saveCounts),
         updatedAt: serverTimestamp(),
       }, { merge: true });
     });
-    setShareCounts(prev => ({ ...prev, [videoId]: nextCount }));
-  }, [interactionDocId, saveCounts, shareCounts]);
+    setShareCounts(prev => {
+      const next = { ...prev };
+      aliases.forEach((k) => { next[k] = nextCount; });
+      return next;
+    });
+  }, [getLikeIdAliases, interactionDocId, saveCounts, shareCounts, resolveVideoSaveCount]);
 
   const toggleSaveLive = useCallback(async (
     videoId: any,
@@ -3815,13 +4168,40 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
   ) => {
     const interactionRef = doc(db, 'videoInteractions', interactionDocId(videoId));
     const accountId = interactionAccountId();
+    const aliases = getLikeIdAliases(videoId);
+    const cleanTargetId = String(videoId ?? '').trim().replace(/^db-/, '');
     let nextLiked = desiredLiked;
     let nextCount = mastiBaseCount(authoritativeCount) ?? Math.max(0, Number(fallbackCount) || 0);
-    setLikedVideos(prev => ({ ...prev, [videoId]: nextLiked }));
-    setLiveLikeCounts(prev => ({ ...prev, [videoId]: nextCount }));
-    setVideos(prev => prev.map(video =>
-      video.id === videoId ? { ...video, likes: nextCount } : video,
-    ));
+
+    const applyLikeUpdate = (likedVal: boolean, countVal: number) => {
+      setLikedVideos(prev => {
+        const next = { ...prev };
+        aliases.forEach((k) => { next[k] = likedVal; });
+        likedVideosRef.current = next;
+        return next;
+      });
+      setLiveLikeCounts(prev => {
+        const next = { ...prev };
+        aliases.forEach((k) => { next[k] = countVal; });
+        liveLikeCountsRef.current = next;
+        return next;
+      });
+      setVideos(prev => prev.map(video => {
+        const vClean = String(video?.id ?? '').trim().replace(/^db-/, '');
+        if (video.id === videoId || (cleanTargetId && vClean === cleanTargetId)) {
+          return {
+            ...video,
+            likes: countVal,
+            likesCount: countVal,
+            isLiked: likedVal,
+            social: { ...(video.social || {}), likes: countVal, isLiked: likedVal },
+          };
+        }
+        return video;
+      }));
+    };
+
+    applyLikeUpdate(nextLiked, nextCount);
 
     await runTransaction(db, async (transaction) => {
       const snapshot = await transaction.get(interactionRef);
@@ -3845,13 +4225,9 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       }, { merge: true });
     });
 
-    setLikedVideos(prev => ({ ...prev, [videoId]: nextLiked }));
-    setLiveLikeCounts(prev => ({ ...prev, [videoId]: nextCount }));
-    setVideos(prev => prev.map(video =>
-      video.id === videoId ? { ...video, likes: nextCount } : video,
-    ));
+    applyLikeUpdate(nextLiked, nextCount);
     return { liked: nextLiked, count: nextCount };
-  }, [interactionAccountId, interactionDocId]);
+  }, [getLikeIdAliases, interactionAccountId, interactionDocId]);
 
   const incrementViewLive = useCallback(async (videoId: any, fallbackCount = 0) => {
     const normalizedVideoId = String(videoId ?? '');
@@ -3890,7 +4266,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       const perAcc = localStorage.getItem(`@masti_profile_dp_${cur.uid}`);
       const cleanPerAcc = perAcc && !/dicebear|bottts|robohash/i.test(perAcc) ? perAcc : '';
       const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
-      const saved = (!lastDpUid || lastDpUid === cur.uid)
+      const saved = (cur.uid && lastDpUid === cur.uid)
         ? localStorage.getItem('@masti_saved_profile_dp')
         : null;
       const cleanSaved = saved && !/dicebear|bottts|robohash/i.test(saved) ? saved : '';
@@ -4307,37 +4683,8 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         } catch {}
       }
 
-      const followersCount = mastiBaseCount(profile.followersCount);
-      const followingCount = mastiBaseCount(profile.followingCount);
-      const hydratedMastiFollowersCount = profile.hasFollowLists
-        ? (Array.isArray(profile.followers) ? profile.followers.length : 0)
-        : (followersCount ?? 0);
-      const hydratedMastiFollowingCount = profile.hasFollowLists
-        ? (Array.isArray(profile.following) ? profile.following.length : 0)
-        : (followingCount ?? 0);
       if (profile.hasFollowLists) {
         hasRemoteFollowListsRef.current = true;
-      }
-      if (
-        followersCount !== undefined &&
-        followersCount !== 1420 &&
-        followersCount !== 1421
-      ) {
-        const nextFollowersCount = Math.max(0, hydratedMastiFollowersCount);
-        remoteMastiBaseFollowCountsRef.current.followers = nextFollowersCount;
-        liveOwnFollowCountsRef.current.followers = nextFollowersCount;
-        setOwnFollowers((prev) => (prev === nextFollowersCount ? prev : nextFollowersCount));
-      }
-      if (
-        followingCount !== undefined &&
-        followingCount !== 156
-      ) {
-        const nextFollowingCount = Math.max(0, hydratedMastiFollowingCount);
-        remoteMastiBaseFollowCountsRef.current.following = nextFollowingCount;
-        if (Date.now() - lastLocalFollowActionAtRef.current >= 4500) {
-          liveOwnFollowCountsRef.current.following = nextFollowingCount;
-          setOwnFollowingCount((prev) => (prev === nextFollowingCount ? prev : nextFollowingCount));
-        }
       }
 
       await reconcileMastiBaseFollowsInLocalStore(
@@ -4358,19 +4705,29 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         ].filter(Boolean) as string[],
         profile,
         explicitUnfollowedKeysRef.current,
+        serverUnfollowsRef.current,
       );
       if (Array.isArray(profile.likedMediaIds) && profile.likedMediaIds.length > 0) {
+        const nowTs = Date.now();
         setLikedVideos((prev) => {
           let changed = false;
           const next = { ...prev };
           profile.likedMediaIds.forEach((rawId: any) => {
             const idStr = String(rawId || '').trim();
             if (!idStr) return;
-            if (!next[idStr]) {
-              next[idStr] = true;
-              changed = true;
+            const cleanId = idStr.replace(/^db-/, '');
+            if (likeInFlightRef.current[cleanId] || nowTs - (recentlyLikedAtRef.current[cleanId] || 0) < 5000) {
+              return;
             }
+            if (next[cleanId] === false || next[idStr] === false) return;
+            [idStr, cleanId, `db-${cleanId}`].forEach((k) => {
+              if (k && !next[k]) {
+                next[k] = true;
+                changed = true;
+              }
+            });
           });
+          if (changed) likedVideosRef.current = next;
           return changed ? next : prev;
         });
       }
@@ -5536,6 +5893,47 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     return map;
   }, [videos, remoteSearchUsers, hydratedVerifiedMap, selectedUser]);
 
+  useMemo(() => {
+    const map = new Map<string, string>();
+    const recordAvatar = (entity: any, rawAvatar: any) => {
+      const clean = normalizeMastiAvatarUrl(rawAvatar);
+      if (!clean || clean.includes('IMG_20261104_231552_36f534da')) return;
+      getVideoOwnerIdentities(entity).forEach((key) => {
+        if (key) map.set(key, clean);
+      });
+    };
+
+    for (const v of videos) {
+      if (!v) continue;
+      recordAvatar(v, v.profileImage || v.avatarUrl || v.profile?.avatarUrl || v.profile?.profileImage);
+    }
+    for (const u of remoteSearchUsers) {
+      if (!u) continue;
+      recordAvatar(u, u.profileImage || u.avatarUrl || u.avatar || u.profile?.avatarUrl);
+    }
+    if (selectedUser) {
+      recordAvatar(
+        selectedUser,
+        selectedUser.profileImage || selectedUser.avatarUrl || selectedUser.avatar || selectedUser.profile?.avatarUrl,
+      );
+    }
+    const cleanOwnDp = normalizeMastiAvatarUrl(profileImage);
+    if (cleanOwnDp && !cleanOwnDp.includes('IMG_20261104_231552_36f534da')) {
+      [currentAuthEmail, currentAuthUid, mastiBaseUserId, userId, name]
+        .filter(Boolean)
+        .forEach((idVal) => {
+          const k = String(idVal).trim().replace(/^@+/, '').toLowerCase();
+          if (k) {
+            map.set(k, cleanOwnDp);
+            if (k.includes('@')) map.set(k.split('@')[0], cleanOwnDp);
+          }
+        });
+    }
+
+    commentAuthorAvatarMapRef.current = map;
+    return map;
+  }, [videos, remoteSearchUsers, selectedUser, profileImage, currentAuthEmail, currentAuthUid, mastiBaseUserId, userId, name]);
+
   const isCreatorVerified = useCallback(
     (entity: any): boolean => {
       if (!isVerificationEnabled || !entity) return false;
@@ -5960,12 +6358,28 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       setFeedConnectivity('online');
       setBackendVideos(fetchedVideos);
       setLiveFeedSyncEpoch((n) => n + 1);
+      const nowLikeSyncMs = Date.now();
       setLiveLikeCounts((previous) => {
         const next = { ...previous };
         fetchedVideos.forEach((video) => {
-          const count = Number(video.social?.likes);
-          if (Number.isFinite(count)) next[String(video.id)] = Math.max(0, count);
+          const vId = String(video.id);
+          const cleanId = vId.replace(/^db-/, '');
+          if (
+            likeInFlightRef.current[cleanId] ||
+            nowLikeSyncMs - (recentlyLikedAtRef.current[cleanId] || 0) < 5000
+          ) {
+            return;
+          }
+          const count = mastiBaseCount(video.social?.likes ?? video.likesCount ?? video.likes);
+          if (count !== undefined) {
+            next[vId] = count;
+            if (cleanId) {
+              next[cleanId] = count;
+              next[`db-${cleanId}`] = count;
+            }
+          }
         });
+        liveLikeCountsRef.current = next;
         return next;
       });
       setShareCounts((previous) => {
@@ -5978,18 +6392,42 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
       });
       setLikedVideos((previous) => {
         const next = { ...previous };
-        const userKey = appAuth.currentUser?.email?.toLowerCase() || appAuth.currentUser?.uid || 'guest';
+        const userKey = getLikeActorId();
         const userSocial = getUserSocialCache(userKey);
         fetchedVideos.forEach((video) => {
           const vId = String(video.id);
-          if (previous[vId] || userSocial.liked?.[vId]) {
-            next[vId] = true;
-          } else if (typeof video.social?.isLiked === 'boolean' && video.social.isLiked) {
-            next[vId] = true;
-          } else if (typeof video.isLiked === 'boolean' && video.isLiked) {
-            next[vId] = true;
+          const cleanId = vId.replace(/^db-/, '');
+          if (
+            likeInFlightRef.current[cleanId] ||
+            nowLikeSyncMs - (recentlyLikedAtRef.current[cleanId] || 0) < 5000
+          ) {
+            return;
+          }
+          const aliases = [vId, cleanId, cleanId ? `db-${cleanId}` : ''].filter(Boolean);
+          let resolved: boolean | undefined;
+          for (const k of aliases) {
+            if (typeof previous[k] === 'boolean') {
+              resolved = previous[k];
+              break;
+            }
+          }
+          if (resolved === undefined) {
+            for (const k of aliases) {
+              if (typeof userSocial.liked?.[k] === 'boolean') {
+                resolved = userSocial.liked[k];
+                break;
+              }
+            }
+          }
+          if (resolved === undefined) {
+            if (typeof video.social?.isLiked === 'boolean') resolved = video.social.isLiked;
+            else if (typeof video.isLiked === 'boolean') resolved = video.isLiked;
+          }
+          if (typeof resolved === 'boolean') {
+            aliases.forEach((k) => { next[k] = resolved as boolean; });
           }
         });
+        likedVideosRef.current = next;
         return next;
       });
       setFollowingUsers((previous) => {
@@ -6013,9 +6451,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
           }
         });
         const nextList = Array.from(next.values());
-        liveOwnFollowCountsRef.current.following = nextList.length;
-        setOwnFollowingCount(nextList.length);
-        return nextList;
+        return sameStringArray(prevArray, nextList) ? prevArray : nextList;
       });
       setSavedVideos((previous) => {
         const next = { ...previous };
@@ -6162,7 +6598,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
 
   const scheduleFeedVideoReady = useCallback((videoId: string) => {
     if (feedVideoEverReadyRef.current[videoId]) {
-      if (liveFeedLoadedRef.current) finishInitialFeedLoading();
+      finishInitialFeedLoading();
       setFeedVideoStates((prev) => (
         prev[videoId] === 'ready' ? prev : { ...prev, [videoId]: 'ready' }
       ));
@@ -6178,9 +6614,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         delete feedVideoReadyTimersRef.current[videoId];
       }
       feedVideoEverReadyRef.current[videoId] = true;
-      if (liveFeedLoadedRef.current) {
-        finishInitialFeedLoading();
-      }
+      finishInitialFeedLoading();
       setFeedVideoStates((prev) => (
         prev[videoId] === 'ready' ? prev : { ...prev, [videoId]: 'ready' }
       ));
@@ -6190,9 +6624,7 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
     feedVideoReadyTimersRef.current[videoId] = setTimeout(() => {
       delete feedVideoReadyTimersRef.current[videoId];
       feedVideoEverReadyRef.current[videoId] = true;
-      if (liveFeedLoadedRef.current) {
-        finishInitialFeedLoading();
-      }
+      finishInitialFeedLoading();
       setFeedVideoStates((prev) => (
         prev[videoId] === 'ready' ? prev : { ...prev, [videoId]: 'ready' }
       ));
@@ -6781,6 +7213,18 @@ const LONG_PRESS_THRESHOLD = 320; // ms — below this on release = "tap", >= th
         ) {
           feedVideoEverReadyRef.current[video.id] = true;
         }
+        if (
+          typeof likedVideosRef.current[optimistic.id] === 'boolean' &&
+          typeof likedVideosRef.current[video.id] !== 'boolean'
+        ) {
+          likedVideosRef.current[video.id] = likedVideosRef.current[optimistic.id];
+        }
+        if (
+          mastiBaseCount(liveLikeCountsRef.current[optimistic.id]) !== undefined &&
+          mastiBaseCount(liveLikeCountsRef.current[video.id]) === undefined
+        ) {
+          liveLikeCountsRef.current[video.id] = liveLikeCountsRef.current[optimistic.id];
+        }
         const optimisticHasAddedSong =
           optimistic.song && !isOwnOriginalSongPlaceholder(optimistic.song, optimistic.id);
         const videoHasAddedSong =
@@ -6919,6 +7363,7 @@ const [profileTabIndex, setProfileTabIndex] = useState(0);
   const [ownFollowingCount, setOwnFollowingCount] = useState<number | null>(null);
   const [selectedProfileCounts, setSelectedProfileCounts] = useState<{
     userId: string;
+    aliases?: string[];
     followers: number;
     following: number;
   } | null>(null);
@@ -9775,7 +10220,7 @@ useEffect(() => {
     }
 
     await stopFeedMusic();
-    if (cancelled || !videoReady) return;
+    if (cancelled) return;
 
     try {
       await Audio.setAudioModeAsync({
@@ -9808,7 +10253,7 @@ useEffect(() => {
       const { sound } = await Audio.Sound.createAsync(
         { uri: activeSongAudioUrl },
         {
-          shouldPlay: !isManuallyPaused,
+          shouldPlay: !isManuallyPaused && videoReady,
           isLooping: false,
           volume: targetVol,
           positionMillis: startMs,
@@ -10134,16 +10579,26 @@ useEffect(() => {
       remoteFollowingStateRef.current.clear();
       explicitUnfollowedKeysRef.current.clear();
       authoritativeServerFollowingKeysRef.current = null;
+      serverUnfollowsRef.current = [];
       hasRemoteFollowListsRef.current = false;
       remoteMastiBaseFollowCountsRef.current = { followers: 0, following: 0 };
       liveOwnFollowCountsRef.current = { followers: 0, following: 0 };
       setOwnFollowingRecords([]);
       // Stop all account-scoped writes while the next account is loading.
       hydratedProfileUidRef.current = null;
+      latestPickedAvatarUriRef.current = '';
+      lastLocalDpSaveAtRef.current = 0;
       setProfileImageUploadUri(null);
       profileImageBeforeUploadRef.current = null;
       setProfileImage('');
       setProfileImageSyncPending(false);
+      try {
+        const prevDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+        if (!user?.uid || prevDpUid !== user.uid) {
+          localStorage.removeItem('@masti_saved_profile_dp');
+          localStorage.removeItem('@masti_last_dp_uid');
+        }
+      } catch {}
       authInitRef.current = true;
       // Local inbox entries are account-scoped. Clear them before hydrating a
       // different account so a previous account's activity cannot
@@ -10190,13 +10645,17 @@ useEffect(() => {
         setFollowersList([]);
         setOwnFollowers(0);
         setOwnFollowingCount(null);
+        likedVideosRef.current = {};
+        pendingDesiredLikeRef.current = {};
+        likeInFlightRef.current = {};
+        recentlyLikedAtRef.current = {};
         setLikedVideos({});
         setSavedVideos({});
         setPinnedVideos({});
         setDeletedVideoIds({});
         setDrafts([]);
         setCustomSongs([]);
-        setVideoComments({});
+        commentsLoadedFromServerRef.current = {};
         setShareCounts({});
         setSaveCounts({});
         setVideoThumbnailOverrides({});
@@ -10456,7 +10915,7 @@ useEffect(() => {
             const cleanPerAcc = normalizeMastiAvatarUrl(perAcc);
             if (cleanPerAcc && !/images\.unsplash\.com\/photo-1534528741775/i.test(cleanPerAcc)) return cleanPerAcc;
             const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
-            if (!lastDpUid || lastDpUid === accountId) {
+            if (accountId && lastDpUid === accountId) {
               const globalDp = localStorage.getItem('@masti_saved_profile_dp') || '';
               const cleanGlobal = normalizeMastiAvatarUrl(globalDp);
               if (cleanGlobal && !/images\.unsplash\.com\/photo-1534528741775/i.test(cleanGlobal)) return cleanGlobal;
@@ -10612,7 +11071,12 @@ useEffect(() => {
           if (sc?.saved && typeof sc.saved === 'object') cachedSaved = { ...cachedSaved, ...sc.saved };
         });
 
-        setLikedVideos({ ...cachedLiked, ...(value('likedVideos', saved.likedVideos ?? {}) || {}) });
+        const mergedHydratedLikes: Record<string, boolean> = {
+          ...(value('likedVideos', saved.likedVideos ?? {}) || {}),
+          ...cachedLiked,
+        };
+        likedVideosRef.current = mergedHydratedLikes;
+        setLikedVideos(mergedHydratedLikes);
         setSavedVideos({
           ...cachedSaved,
           ...(value('savedVideos', value('savedPosts', saved.savedVideos ?? {})) || {}),
@@ -10923,35 +11387,8 @@ useEffect(() => {
                   setFacebook(effectiveSocial.facebook);
                 }
 
-                const remoteFollowersCount = mastiBaseCount(remoteProfile.followersCount);
-                const hydratedRemoteFollowersCount = remoteProfile.hasFollowLists
-                  ? (Array.isArray(remoteProfile.followers) ? remoteProfile.followers.length : 0)
-                  : (remoteFollowersCount ?? 0);
                 if (remoteProfile.hasFollowLists) {
                   hasRemoteFollowListsRef.current = true;
-                }
-                if (
-                  remoteFollowersCount !== undefined &&
-                  remoteFollowersCount !== 1420 &&
-                  remoteFollowersCount !== 1421
-                ) {
-                  const nextFollowers = Math.max(0, hydratedRemoteFollowersCount);
-                  remoteMastiBaseFollowCountsRef.current.followers = nextFollowers;
-                  liveOwnFollowCountsRef.current.followers = nextFollowers;
-                  setOwnFollowers(nextFollowers);
-                }
-                const remoteFollowingCount = mastiBaseCount(remoteProfile.followingCount);
-                const hydratedRemoteFollowingCount = remoteProfile.hasFollowLists
-                  ? (Array.isArray(remoteProfile.following) ? remoteProfile.following.length : 0)
-                  : (remoteFollowingCount ?? 0);
-                if (
-                  remoteFollowingCount !== undefined &&
-                  remoteFollowingCount !== 156
-                ) {
-                  const nextFollowing = Math.max(0, hydratedRemoteFollowingCount);
-                  remoteMastiBaseFollowCountsRef.current.following = nextFollowing;
-                  liveOwnFollowCountsRef.current.following = nextFollowing;
-                  setOwnFollowingCount(nextFollowing);
                 }
 
                 await reconcileMastiBaseFollowsInLocalStore(
@@ -10970,18 +11407,29 @@ useEffect(() => {
                   ].filter(Boolean) as string[],
                   remoteProfile,
                   explicitUnfollowedKeysRef.current,
+                  serverUnfollowsRef.current,
                 );
                 if (Array.isArray(remoteProfile.likedMediaIds) && remoteProfile.likedMediaIds.length > 0) {
+                  const nowTs = Date.now();
                   setLikedVideos((prev) => {
                     const next = { ...prev };
                     let changed = false;
                     remoteProfile.likedMediaIds.forEach((rawId: any) => {
                       const idStr = String(rawId || '').trim();
-                      if (idStr && !next[idStr]) {
-                        next[idStr] = true;
-                        changed = true;
+                      if (!idStr) return;
+                      const cleanId = idStr.replace(/^db-/, '');
+                      if (likeInFlightRef.current[cleanId] || nowTs - (recentlyLikedAtRef.current[cleanId] || 0) < 5000) {
+                        return;
                       }
+                      if (next[cleanId] === false || next[idStr] === false) return;
+                      [idStr, cleanId, `db-${cleanId}`].forEach((k) => {
+                        if (k && !next[k]) {
+                          next[k] = true;
+                          changed = true;
+                        }
+                      });
                     });
+                    if (changed) likedVideosRef.current = next;
                     return changed ? next : prev;
                   });
                 }
@@ -11090,8 +11538,10 @@ useEffect(() => {
                   video.accountId === accountId ||
                   video.accountId === effectiveSyncEmail ||
                   (syncedOnBoot?.mastiBaseUserId && String(video.backendUserId) === String(syncedOnBoot.mastiBaseUserId)) ||
-                  normalizedIdentity(video.userId) === normalizedIdentity(finalBootHandle) ||
-                  normalizedIdentity(video.user) === normalizedIdentity(finalBootHandle) ||
+                  (!isPlaceholderProfileHandle(finalBootHandle) && (
+                    normalizedIdentity(video.userId) === normalizedIdentity(finalBootHandle) ||
+                    normalizedIdentity(video.user) === normalizedIdentity(finalBootHandle)
+                  )) ||
                   (isMasterAdmin && isMasterCreatorAdminRecord(video))
                     ? {
                         ...video,
@@ -11197,6 +11647,22 @@ useEffect(() => {
       const serverData = await fetchServerFollows(ownerIdentities);
       if (!serverData) return;
 
+      const ownerNormSet = new Set(ownerIdentities.map(normalizedIdentity).filter(Boolean));
+      const nextUnfollows = Array.isArray(serverData.unfollows) ? serverData.unfollows : [];
+      serverUnfollowsRef.current = nextUnfollows;
+      nextUnfollows.forEach((t) => {
+        const isOwnerFollower = Array.isArray(t?.followerAliases) && t.followerAliases.some((a) => ownerNormSet.has(normalizedIdentity(a)));
+        if (isOwnerFollower && Array.isArray(t?.followeeAliases)) {
+          t.followeeAliases.forEach((a) => {
+            const k = normalizedIdentity(a);
+            if (k) {
+              explicitUnfollowedKeysRef.current.add(k);
+              remoteFollowingStateRef.current.delete(k);
+            }
+          });
+        }
+      });
+
       const serverFollowingKeys = new Set<string>();
       (serverData.following || []).forEach((rec: any) => {
         const tKeys = [
@@ -11297,10 +11763,8 @@ useEffect(() => {
         return tKeys.some((k) => ownerIdentities.has(k));
       });
       const { records, duplicateDocIds } = dedupeFollowDocs(matchingDocs, 'follower', ownerIdentities);
-      const effectiveFollowersCount = hasRemoteFollowListsRef.current
-        ? records.length
-        : Math.max(records.length, remoteMastiBaseFollowCountsRef.current.followers);
-      liveOwnFollowCountsRef.current.followers = records.length;
+      const effectiveFollowersCount = records.length;
+      liveOwnFollowCountsRef.current.followers = effectiveFollowersCount;
       setOwnFollowers((prev) => (prev === effectiveFollowersCount ? prev : effectiveFollowersCount));
       const nextSig = followRecordsSignature(records);
       setFollowersList((prev) => (followRecordsSignature(prev) === nextSig ? prev : records));
@@ -11383,11 +11847,8 @@ useEffect(() => {
         }
       });
       const nextFollowing = Array.from(merged.values());
-      const inLocalFollowGrace = Date.now() - lastLocalFollowActionAtRef.current < 4500;
-      const effectiveFollowingCount = (hasRemoteFollowListsRef.current || inLocalFollowGrace)
-        ? nextFollowing.length
-        : Math.max(nextFollowing.length, remoteMastiBaseFollowCountsRef.current.following);
-      liveOwnFollowCountsRef.current.following = nextFollowing.length;
+      const effectiveFollowingCount = nextFollowing.length;
+      liveOwnFollowCountsRef.current.following = effectiveFollowingCount;
       setFollowingUserAliases((prev) => (sameStringArray(prev, safeAliases) ? prev : safeAliases));
       setFollowingUsers((prev) => (sameStringArray(prev, nextFollowing) ? prev : nextFollowing));
       setOwnFollowingCount((prev) => (prev === effectiveFollowingCount ? prev : effectiveFollowingCount));
@@ -11404,23 +11865,25 @@ useEffect(() => {
 
   const selectedProfileLookupCandidates = selectedUser
     ? Array.from(new Set([
-        selectedUser.profile?.email,
-        selectedUser.email,
         selectedUser.profile?.mastiBaseUserId,
         selectedUser.mastiBaseUserId,
         selectedUser.backendUserId,
         selectedUser.profile?.id,
+        selectedUser.profile?.email,
+        selectedUser.email,
+        selectedUser.profile?.username,
+        selectedUser.username,
+        selectedUser.userId,
+        selectedUser.user,
         selectedUser.profile?.firebaseUid,
         selectedUser.profile?.authUid,
         selectedUser.profile?.uid,
         selectedUser.firebaseUid,
         selectedUser.authUid,
         selectedUser.uid,
-        selectedUser.profile?.username,
-        selectedUser.username,
-        selectedUser.userId,
-        selectedUser.user,
-      ].map((value) => String(value ?? '').trim()).filter(Boolean)))
+      ]
+        .map((value) => String(value ?? '').trim())
+        .filter((value) => Boolean(value) && !/@mastiapp\.io$/i.test(value))))
     : [];
   const selectedProfileLookupKey = selectedProfileLookupCandidates.join('\u001f');
 
@@ -11430,10 +11893,12 @@ useEffect(() => {
       selectedProfileLookupCandidates.map(normalizedIdentity).filter(Boolean),
     );
 
+    let remoteProfile: any = null;
+    let fallbackStubProfile: any = null;
     for (const candidate of selectedProfileLookupCandidates) {
-      let remoteProfile: any;
+      let candidateProfile: any;
       try {
-        remoteProfile = await lookupMastiBaseUser(candidate);
+        candidateProfile = await lookupMastiBaseUser(candidate);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (/not configured|HTTP (?:401|403|5\d\d)|failed to fetch|network request failed/i.test(message)) {
@@ -11443,8 +11908,29 @@ useEffect(() => {
         continue;
       }
 
-      if (!remoteProfile) continue;
+      if (!candidateProfile || candidateProfile.lookupFailed) continue;
       if (isCancelled?.()) return;
+
+      const hasRealId = Boolean(
+        (candidateProfile.mastiBaseUserId && String(candidateProfile.mastiBaseUserId).startsWith('usr_')) ||
+        (candidateProfile.email && !String(candidateProfile.email).endsWith('@mastiapp.io')),
+      );
+      if (hasRealId && !candidateProfile.isSyntheticStub) {
+        remoteProfile = candidateProfile;
+        break;
+      }
+      if (!fallbackStubProfile) {
+        fallbackStubProfile = candidateProfile;
+      } else if (
+        (Array.isArray(candidateProfile.followers) && candidateProfile.followers.length > (fallbackStubProfile.followers?.length || 0)) ||
+        (candidateProfile.avatarUrl && !fallbackStubProfile.avatarUrl)
+      ) {
+        fallbackStubProfile = candidateProfile;
+      }
+    }
+
+    if (!remoteProfile) remoteProfile = fallbackStubProfile;
+    if (!remoteProfile || isCancelled?.()) return;
 
       const isMasterAdminProfile =
         isMasterCreatorAdminRecord(remoteProfile) ||
@@ -11527,6 +12013,8 @@ useEffect(() => {
           ...(isMasterAdminProfile ? MASTER_CREATOR_ADMIN_LEGACY_ALIASES : []),
         ].filter(Boolean) as string[],
         remoteProfile,
+        undefined,
+        serverUnfollowsRef.current,
       );
       if (isCancelled?.()) return;
 
@@ -11585,16 +12073,6 @@ useEffect(() => {
             remoteProfile.id ||
             current.mastiBaseUserId ||
             current.backendUserId;
-        const hydratedRemoteFollowerLen = remoteProfile.hasFollowLists
-          ? (Array.isArray(remoteProfile.followers) ? remoteProfile.followers.length : 0)
-          : (remoteProfile.followersCount ?? current.followers ?? current.followersCount ?? currentProfile.followersCount ?? 0);
-        const hydratedRemoteFollowingLen = remoteProfile.hasFollowLists
-          ? (Array.isArray(remoteProfile.following) ? remoteProfile.following.length : 0)
-          : (remoteProfile.followingCount ?? current.following ?? current.followingCount ?? currentProfile.followingCount ?? 0);
-        const nextFollowers = hydratedRemoteFollowerLen;
-        const nextFollowersCount = hydratedRemoteFollowerLen;
-        const nextFollowing = hydratedRemoteFollowingLen;
-        const nextFollowingCount = hydratedRemoteFollowingLen;
         const nextInstagram =
           remoteSocialLinks.instagram ||
           current.instagram ||
@@ -11622,10 +12100,6 @@ useEffect(() => {
           current.bio === bio &&
           current.profileImage === avatar &&
           current.avatarUrl === avatar &&
-          current.followers === nextFollowers &&
-          current.followersCount === nextFollowersCount &&
-          current.following === nextFollowing &&
-          current.followingCount === nextFollowingCount &&
           current.isVerified === remoteVerified &&
           current.instagram === nextInstagram &&
           current.youtube === nextYoutube &&
@@ -11646,10 +12120,6 @@ useEffect(() => {
           bio,
           profileImage: avatar,
           avatarUrl: avatar,
-          followers: nextFollowers,
-          followersCount: nextFollowersCount,
-          following: nextFollowing,
-          followingCount: nextFollowingCount,
           isVerified: remoteVerified,
           instagram: nextInstagram,
           youtube: nextYoutube,
@@ -11667,33 +12137,6 @@ useEffect(() => {
           },
         };
       });
-      if (Date.now() - lastLocalFollowActionAtRef.current >= 1500) {
-        const syncedUserId = String(
-          remoteProfile.userId ||
-            remoteProfile.username ||
-            selectedUserRef.current?.user ||
-            selectedUserRef.current?.userId ||
-            '',
-        ).trim();
-        const syncedFollowers = remoteProfile.hasFollowLists
-          ? (Array.isArray(remoteProfile.followers) ? remoteProfile.followers.length : 0)
-          : Number(remoteProfile.followersCount ?? 0) || 0;
-        const syncedFollowing = remoteProfile.hasFollowLists
-          ? (Array.isArray(remoteProfile.following) ? remoteProfile.following.length : 0)
-          : Number(remoteProfile.followingCount ?? 0) || 0;
-        if (syncedUserId) {
-          setSelectedProfileCounts((prev) =>
-            prev &&
-            prev.userId === syncedUserId &&
-            prev.followers === syncedFollowers &&
-            prev.following === syncedFollowing
-              ? prev
-              : { userId: syncedUserId, followers: syncedFollowers, following: syncedFollowing },
-          );
-        }
-      }
-      return;
-    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isProfile, selectedProfileLookupKey]);
 
@@ -11713,7 +12156,7 @@ useEffect(() => {
         void refreshSelectedPublicProfile(() => cancelled);
         void refreshSelectedProfileFollowsRef.current();
       }
-    }, 2500);
+    }, 3500);
     return () => {
       cancelled = true;
       clearInterval(liveProfileTimer);
@@ -11740,14 +12183,16 @@ useEffect(() => {
     ].filter(Boolean))) as string[];
     const serverData = await fetchServerFollows(targetIdentities);
     if (!serverData) return;
+    if (Array.isArray(serverData.unfollows) && serverData.unfollows.length > 0) {
+      serverUnfollowsRef.current = serverData.unfollows;
+    }
     await reconcileServerFollowsInLocalStore(db, targetIdentities, serverData);
   }, [isProfile, selectedUser, userId]);
 
   refreshSelectedProfileFollowsRef.current = refreshSelectedProfileFollows;
 
   // Keep another user's profile follower/following totals live while the
-  // profile is open. The follow documents use the same stable handle as the
-  // follow button, so both devices see the same counts.
+  // profile is open, strictly from the reconciled real follow records list.
   useEffect(() => {
     const activeSelectedUser = selectedUserRef.current;
     if (!isProfile || !activeSelectedUser) {
@@ -11783,14 +12228,9 @@ useEffect(() => {
     const targetOwnerIdentities = new Set(
       targetIdentities.map(normalizedIdentity).filter(Boolean),
     );
-    const remoteBaselineFollowers = Number(
-      activeSelectedUser.followersCount ?? activeSelectedUser.followers ?? activeSelectedUser.profile?.followersCount ?? 0,
-    ) || 0;
-    const remoteBaselineFollowing = Number(
-      activeSelectedUser.followingCount ?? activeSelectedUser.following ?? activeSelectedUser.profile?.followingCount ?? 0,
-    ) || 0;
-    let followers = remoteBaselineFollowers;
-    let following = remoteBaselineFollowing;
+    const targetAliasesList = Array.from(targetOwnerIdentities);
+    let followers = 0;
+    let following = 0;
     const publishCounts = () => {
       setSelectedProfileCounts((prev) =>
         prev &&
@@ -11798,7 +12238,7 @@ useEffect(() => {
         prev.followers === followers &&
         prev.following === following
           ? prev
-          : { userId: targetUserId, followers, following },
+          : { userId: targetUserId, aliases: targetAliasesList, followers, following },
       );
     };
     const unsubscribeFollows = onSnapshot(collection(db, 'follows'), (snapshot) => {
@@ -11831,22 +12271,8 @@ useEffect(() => {
       });
       const dedupedFollowers = dedupeFollowDocs(followerDocs, 'follower', targetOwnerIdentities);
       const dedupedFollowing = dedupeFollowDocs(followingDocs, 'followee', targetOwnerIdentities);
-      const liveRemoteFollowers = Number(
-        selectedUserRef.current?.followersCount ?? selectedUserRef.current?.followers ?? remoteBaselineFollowers,
-      ) || 0;
-      const liveRemoteFollowing = Number(
-        selectedUserRef.current?.followingCount ?? selectedUserRef.current?.following ?? remoteBaselineFollowing,
-      ) || 0;
-      const remoteHasLists = Boolean(
-        selectedUserRef.current?.profile?.hasFollowLists ?? selectedUserRef.current?.hasFollowLists,
-      );
-      const inLocalFollowGrace = Date.now() - lastLocalFollowActionAtRef.current < 4500;
-      followers = remoteHasLists
-        ? liveRemoteFollowers
-        : Math.max(dedupedFollowers.records.length, liveRemoteFollowers);
-      following = remoteHasLists
-        ? liveRemoteFollowing
-        : Math.max(dedupedFollowing.records.length, liveRemoteFollowing);
+      followers = dedupedFollowers.records.length;
+      following = dedupedFollowing.records.length;
       const nextFollowerSig = followRecordsSignature(dedupedFollowers.records);
       const nextFollowingSig = followRecordsSignature(dedupedFollowing.records);
       setSelectedProfileFollowersList((prev) =>
@@ -11855,9 +12281,7 @@ useEffect(() => {
       setSelectedProfileFollowingList((prev) =>
         followRecordsSignature(prev) === nextFollowingSig ? prev : dedupedFollowing.records,
       );
-      if (!inLocalFollowGrace) {
-        publishCounts();
-      }
+      publishCounts();
       const allDups = [...dedupedFollowers.duplicateDocIds, ...dedupedFollowing.duplicateDocIds];
       if (allDups.length > 0) {
         allDups.forEach((dupId) => {
@@ -11869,6 +12293,9 @@ useEffect(() => {
     let cancelledProfileFollowSync = false;
     void fetchServerFollows(targetIdentities).then((serverData) => {
       if (cancelledProfileFollowSync || !serverData) return;
+      if (Array.isArray(serverData.unfollows) && serverData.unfollows.length > 0) {
+        serverUnfollowsRef.current = serverData.unfollows;
+      }
       void reconcileServerFollowsInLocalStore(db, targetIdentities, serverData);
     });
 
@@ -11914,6 +12341,15 @@ useEffect(() => {
       'default',
       'user@masti.in',
     ]);
+    const recSet = new Set(
+      [
+        notification?.recipientId,
+        notification?.videoOwnerId,
+        ...(Array.isArray(notification?.recipientAliases) ? notification.recipientAliases : []),
+      ]
+        .map((v) => String(v ?? '').trim().replace(/^@+/, '').toLowerCase())
+        .filter(Boolean),
+    );
     const candidates = [
       notification?.actorId,
       notification?.senderId,
@@ -11922,13 +12358,15 @@ useEffect(() => {
       notification?.userName,
       notification?.fromUserName,
       notification?.actorName,
-      notification?.userId,
+      !recSet.has(String(notification?.userId ?? '').trim().replace(/^@+/, '').toLowerCase())
+        ? notification?.userId
+        : null,
     ];
     for (const cand of candidates) {
       if (!cand) continue;
       const str = String(cand).trim();
       const norm = str.replace(/^@+/, '').toLowerCase();
-      if (!norm || placeholderLabels.has(norm) || /^usr_anonymous\b/.test(norm)) continue;
+      if (!norm || placeholderLabels.has(norm) || /^usr_anonymous\b/.test(norm) || recSet.has(norm)) continue;
       if (str.includes('@') && str.includes('.')) {
         return '@' + str.split('@')[0].replace(/^@+/, '');
       }
@@ -12447,8 +12885,16 @@ useEffect(() => {
       ? profileImage
       : (() => {
           try {
-            const s = localStorage.getItem('@masti_saved_profile_dp');
-            return (s && !/dicebear|bottts|robohash/i.test(s)) ? s : '';
+            const activeUid = appAuth.currentUser?.uid || '';
+            if (!activeUid) return '';
+            const perAcc = localStorage.getItem(`@masti_profile_dp_${activeUid}`);
+            if (perAcc && !/dicebear|bottts|robohash/i.test(perAcc)) return perAcc;
+            const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+            if (lastDpUid === activeUid) {
+              const s = localStorage.getItem('@masti_saved_profile_dp');
+              if (s && !/dicebear|bottts|robohash/i.test(s)) return s;
+            }
+            return '';
           } catch { return ''; }
         })() || (appAuth.currentUser?.photoURL || '');
 
@@ -12616,8 +13062,16 @@ useEffect(() => {
         ? profileImage
         : (() => {
             try {
-              const s = localStorage.getItem('@masti_saved_profile_dp');
-              return (s && !/dicebear|bottts|robohash/i.test(s)) ? s : '';
+              const activeUid = appAuth.currentUser?.uid || '';
+              if (!activeUid) return '';
+              const perAcc = localStorage.getItem(`@masti_profile_dp_${activeUid}`);
+              if (perAcc && !/dicebear|bottts|robohash/i.test(perAcc)) return perAcc;
+              const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
+              if (lastDpUid === activeUid) {
+                const s = localStorage.getItem('@masti_saved_profile_dp');
+                if (s && !/dicebear|bottts|robohash/i.test(s)) return s;
+              }
+              return '';
             } catch { return ''; }
           })();
       if (activeDp) return activeDp;
@@ -12670,7 +13124,7 @@ useEffect(() => {
               const perAcc = localStorage.getItem(`@masti_profile_dp_${uid}`) || '';
               if (perAcc && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(perAcc)) return perAcc;
               const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
-              if (!lastDpUid || lastDpUid === uid) {
+              if (uid && lastDpUid === uid) {
                 const s = localStorage.getItem('@masti_saved_profile_dp');
                 if (s && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(s)) return s;
               }
@@ -14482,14 +14936,21 @@ useEffect(() => {
               setMastiBaseUserId(MASTER_CREATOR_ADMIN_MASTIBASE_ID);
             } else if (syncedAvatar?.mastiBaseUserId) {
               setMastiBaseUserId(syncedAvatar.mastiBaseUserId);
+              void saveProfileCoreRecord(accountId, {
+                mastiBaseUserId: syncedAvatar.mastiBaseUserId,
+                profileImage: cloudUrl,
+                profileImageSyncPending: false,
+              }).catch(() => {});
             }
             setProfileImageSyncPending(false);
             setVideos((previous) => previous.map((video) => (
               video.accountId === appAuth.currentUser?.uid ||
               video.accountId === effectiveEmail ||
               (latestMastiId && String(video.backendUserId) === String(latestMastiId)) ||
-              normalizedIdentity(video.userId) === normalizedIdentity(latestHandle) ||
-              normalizedIdentity(video.user) === normalizedIdentity(latestHandle) ||
+              (!isPlaceholderProfileHandle(latestHandle) && (
+                normalizedIdentity(video.userId) === normalizedIdentity(latestHandle) ||
+                normalizedIdentity(video.user) === normalizedIdentity(latestHandle)
+              )) ||
               (isMasterAdmin && isMasterCreatorAdminRecord(video))
                 ? {
                     ...video,
@@ -15144,6 +15605,65 @@ useEffect(() => {
       );
       if (nextPublicAvatarCache) {
         setPublicProfileAvatarCache(nextPublicAvatarCache);
+      }
+      if (appAvatar && /^https?:\/\//i.test(appAvatar)) {
+        const authorKeys = [
+          accountId,
+          effectiveEmail,
+          savedHandle,
+          syncedHandle,
+          mastiBaseUserId,
+          syncedMastiBaseUserId,
+        ]
+          .filter(Boolean)
+          .map((k) => String(k).trim().replace(/^@+/, '').toLowerCase());
+        authorKeys.forEach((k) => {
+          commentAuthorAvatarMapRef.current.set(k, appAvatar);
+          if (k.includes('@')) commentAuthorAvatarMapRef.current.set(k.split('@')[0], appAvatar);
+          try {
+            localStorage.setItem(`@masti_profile_dp_${k}`, appAvatar);
+          } catch {}
+        });
+        setVideoComments((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const [vid, list] of Object.entries(next)) {
+            if (!Array.isArray(list)) continue;
+            const updatedList = list.map((c) => {
+              const cKeys = [c.userId, c.userName, c.username, c.name, c.email]
+                .filter(Boolean)
+                .map((k) => String(k).trim().replace(/^@+/, '').toLowerCase());
+              if (
+                cKeys.some(
+                  (k) => authorKeys.includes(k) || (k.includes('@') && authorKeys.includes(k.split('@')[0])),
+                )
+              ) {
+                changed = true;
+                return {
+                  ...c,
+                  userAvatar: appAvatar,
+                  profilePic: appAvatar,
+                  avatar: appAvatar,
+                  profileImage: appAvatar,
+                  avatarUrl: appAvatar,
+                };
+              }
+              return c;
+            });
+            if (changed) next[vid] = updatedList;
+          }
+          return changed ? next : prev;
+        });
+        void registerChatDirectoryUser({
+          primaryId: accountId,
+          userId: syncedHandle || accountId,
+          name: isMasterAdmin ? MASTER_CREATOR_ADMIN_DISPLAY_NAME : cleanDisplayName(syncedName),
+          avatar: appAvatar,
+          email: isMasterAdmin ? MASTER_CREATOR_ADMIN_EMAIL : effectiveEmail,
+          authUid: accountId,
+          mastiBaseUserId: syncedMastiBaseUserId || mastiBaseUserId,
+          aliases: authorKeys,
+        });
       }
       setName(syncedName);
       setUserId(syncedHandle);
@@ -17102,22 +17622,6 @@ useEffect(() => {
           isFollowing: desiredFollowing,
         }).catch(() => {});
       }
-      const serverFollowersCount = mastiBaseCount(response.followersCount);
-      if (serverFollowersCount !== undefined) {
-        setVideos(prev => prev.map(v => (targetMatches(v) ? { ...v, followers: serverFollowersCount } : v)));
-        setSelectedUser((previous: any) => {
-          if (!previous || !targetMatches(previous)) return previous;
-          return {
-            ...previous,
-            followers: serverFollowersCount,
-            followersCount: serverFollowersCount,
-          };
-        });
-        setSelectedProfileCounts((previous) => {
-          if (!previous || !targetKeys.includes(normalizedIdentity(previous.userId))) return previous;
-          return { ...previous, followers: serverFollowersCount };
-        });
-      }
     } catch (err) {
       // Rollback optimistic update on failure
       setVideos(prev => prev.map(v => {
@@ -17194,31 +17698,33 @@ useEffect(() => {
     setFollowingUsers((previous) => dedupeFollowingArray(Array.isArray(previous) ? previous : []));
     setOwnFollowingCount(nextFollowingSnapshot.length);
 
+    const videoMatchedTargetAliases = videos
+      .filter((v) => getVideoOwnerIdentities(v).some((id) => targetKeys.includes(id)))
+      .flatMap((v) => getVideoOwnerIdentities(v));
     let resolvedTargetAliases = Array.from(new Set([
       ...targetKeys,
+      ...videoMatchedTargetAliases,
       ...getCachedMastiBaseAliases(targetKeys),
     ]));
-    if (desiredFollowing && !isFollowing) {
-      void (async () => {
-        try {
-          if (!resolvedTargetAliases.some((a) => a.startsWith('usr_') && a !== 'usr_anonymous')) {
-            const p = await getMastiBaseProfile(String(targetNotificationId || targetUserName)).catch(() => null);
-            if (p) {
-              resolvedTargetAliases = Array.from(new Set([
-                ...resolvedTargetAliases,
-                ...[p.mastiBaseUserId, p.id, p.email, p.username, p.userId]
-                  .map(normalizedIdentity)
-                  .filter(Boolean),
-              ]));
-            }
-          }
-          await sendNotification(String(targetNotificationId), {
-            type: 'follow',
-            recipientAliases: resolvedTargetAliases,
-          });
-        } catch {}
-      })();
+    if (desiredFollowing && !resolvedTargetAliases.some((a) => a.startsWith('usr_') && a !== 'usr_anonymous')) {
+      const lookupHint =
+        resolvedTargetAliases.find((a) => a.includes('@') && !/@mastiapp\.io$/i.test(a)) ||
+        String(targetNotificationId || targetUserName);
+      const p = await getMastiBaseProfile(lookupHint).catch(() => null);
+      if (p) {
+        resolvedTargetAliases = Array.from(new Set([
+          ...resolvedTargetAliases,
+          ...[p.mastiBaseUserId, p.id, p.email, p.username, p.userId]
+            .map(normalizedIdentity)
+            .filter(Boolean),
+        ]));
+      }
     }
+
+    const resolvedBestTargetId =
+      resolvedTargetAliases.find((a) => a.startsWith('usr_') && a !== 'usr_anonymous') ||
+      resolvedTargetAliases.find((a) => a.includes('@') && !/@mastiapp\.io$/i.test(a)) ||
+      String(targetNotificationId);
 
     const followRecordPayload = {
       followerId: userId,
@@ -17233,17 +17739,28 @@ useEffect(() => {
       followerEmail: currentUser.email?.trim().toLowerCase() || undefined,
       followerUid: currentUser.uid,
       followerAliases: myKeys,
-      followeeBackendId: targetNotificationId,
+      followeeBackendId: resolvedBestTargetId,
       followeeEmail: target?.email || target?.userEmail || undefined,
       followeeAliases: resolvedTargetAliases,
+      ...(desiredFollowing ? { createdAt: new Date().toISOString() } : {}),
     };
 
-    void syncServerFollow({
-      isFollowing: desiredFollowing,
-      followerAliases: myKeys,
-      followeeAliases: resolvedTargetAliases,
-      record: followRecordPayload,
-    });
+    await Promise.allSettled([
+      syncServerFollow({
+        isFollowing: desiredFollowing,
+        followerAliases: myKeys,
+        followeeAliases: resolvedTargetAliases,
+        record: followRecordPayload,
+      }),
+      ...(desiredFollowing && !isFollowing
+        ? [
+            sendNotification(resolvedBestTargetId, {
+              type: 'follow',
+              recipientAliases: resolvedTargetAliases,
+            }),
+          ]
+        : []),
+    ]);
 
     try {
       const allFollowsSnap = await getDocs(collection(db, 'follows'));
@@ -17289,37 +17806,55 @@ useEffect(() => {
 
 
   const handleLike = async (item) => {
-    const actorId =
-      appAuth.currentUser?.email?.trim().toLowerCase() ||
-      appAuth.currentUser?.uid ||
-      userId ||
-      'default';
-    const userSocial = getUserSocialCache(actorId);
-    const isLiked = likedVideos[item.id] ?? userSocial.liked?.[item.id] ?? item.isLiked === true;
-    const nextLiked = !isLiked;
+    if (!item?.id) return;
+    const actorId = getLikeActorId();
+    const aliases = getLikeIdAliases(item.id);
+    const mediaId = String(item?.id ?? '').trim().replace(/^db-/, '');
 
-    const currentLikeCount = Number(
-      liveLikeCounts[item.id] ??
-      item.likes ??
-      item.social?.likes ??
-      0
-    );
+    const isLiked = resolveVideoLikedState(item, likedVideosRef.current);
+    const nextLiked = !isLiked;
+    const currentLikeCount = resolveVideoLikeCount(item, liveLikeCountsRef.current);
     const optimisticLikeCount = nextLiked
       ? currentLikeCount + 1
       : Math.max(0, currentLikeCount - 1);
 
-    setLikedVideos(prev => ({ ...prev, [item.id]: nextLiked }));
-    setLiveLikeCounts(prev => ({ ...prev, [item.id]: optimisticLikeCount }));
-    setVideos(prev => prev.map(v =>
-      v.id === item.id ? { ...v, likes: optimisticLikeCount, isLiked: nextLiked } : v,
-    ));
+    const applyLocalLikeState = (likedVal: boolean, countVal: number) => {
+      if (mediaId) {
+        recentlyLikedAtRef.current[mediaId] = Date.now();
+      }
+      setLikedVideos(prev => {
+        const next = { ...prev };
+        aliases.forEach((k) => { next[k] = likedVal; });
+        likedVideosRef.current = next;
+        return next;
+      });
+      setLiveLikeCounts(prev => {
+        const next = { ...prev };
+        aliases.forEach((k) => { next[k] = countVal; });
+        liveLikeCountsRef.current = next;
+        return next;
+      });
+      setVideos(prev => prev.map(v => {
+        const vClean = String(v?.id ?? '').trim().replace(/^db-/, '');
+        if (v.id === item.id || (mediaId && vClean === mediaId)) {
+          return {
+            ...v,
+            likes: countVal,
+            likesCount: countVal,
+            isLiked: likedVal,
+            social: { ...(v.social || {}), likes: countVal, isLiked: likedVal },
+          };
+        }
+        return v;
+      }));
 
-    const mediaId = String(item?.id ?? '').replace(/^db-/, '');
-    const cache = getUserSocialCache(actorId);
-    cache.liked = cache.liked || {};
-    cache.liked[item.id] = nextLiked;
-    if (mediaId) cache.liked[mediaId] = nextLiked;
-    saveUserSocialCache(actorId, cache);
+      const cache = getUserSocialCache(actorId);
+      cache.liked = cache.liked || {};
+      aliases.forEach((k) => { cache.liked[k] = likedVal; });
+      saveUserSocialCache(actorId, cache);
+    };
+
+    applyLocalLikeState(nextLiked, optimisticLikeCount);
 
     Animated.sequence([
       Animated.spring(likeScale, { toValue: nextLiked ? 1.4 : 0.85, friction: 3, useNativeDriver: true }),
@@ -17335,50 +17870,121 @@ useEffect(() => {
       notifyVideoOwner(item, 'like').catch(() => {});
     }
 
+    pendingDesiredLikeRef.current[mediaId] = nextLiked;
+    if (likeInFlightRef.current[mediaId]) {
+      return;
+    }
+
+    likeInFlightRef.current[mediaId] = true;
+    let lastConfirmedLiked = nextLiked;
+    let lastConfirmedCount = optimisticLikeCount;
+
     try {
-      const response = normalizeMastiBaseActionResponse(await likeMastiBaseVideo({
-        mediaId,
-        userId: actorId,
-        userName: name || actorId,
-        userAvatar: profileImage || '',
-        like: nextLiked,
-      }));
-      const confirmedCount = mastiBaseCount(response.likesCount) ?? optimisticLikeCount;
-      setLiveLikeCounts(prev => ({ ...prev, [item.id]: confirmedCount }));
+      while (typeof pendingDesiredLikeRef.current[mediaId] === 'boolean') {
+        const targetLiked = pendingDesiredLikeRef.current[mediaId] as boolean;
+        delete pendingDesiredLikeRef.current[mediaId];
+
+        let response = normalizeMastiBaseActionResponse(await likeMastiBaseVideo({
+          mediaId,
+          userId: actorId,
+          userName: name || actorId,
+          userAvatar: profileImage || '',
+          like: targetLiked,
+        }));
+
+        // MastiBase /api/v1/social/like behaves as a toggle endpoint (ignoring `like`),
+        // so if the server was previously out of sync and toggled opposite to user intent,
+        // issue a single corrective toggle when the user's latest intent is still `targetLiked`.
+        if (
+          !response.fromFallback &&
+          typeof response.isLiked === 'boolean' &&
+          response.isLiked !== targetLiked &&
+          pendingDesiredLikeRef.current[mediaId] === undefined
+        ) {
+          response = normalizeMastiBaseActionResponse(await likeMastiBaseVideo({
+            mediaId,
+            userId: actorId,
+            userName: name || actorId,
+            userAvatar: profileImage || '',
+            like: targetLiked,
+          }));
+        }
+
+        if (!response.fromFallback) {
+          lastConfirmedLiked =
+            typeof response.isLiked === 'boolean' ? response.isLiked : targetLiked;
+          lastConfirmedCount =
+            mastiBaseCount(response.likesCount) ??
+            resolveVideoLikeCount(item, liveLikeCountsRef.current);
+        } else {
+          lastConfirmedLiked = targetLiked;
+          lastConfirmedCount = resolveVideoLikeCount(item, liveLikeCountsRef.current);
+        }
+
+        if (pendingDesiredLikeRef.current[mediaId] === undefined) {
+          applyLocalLikeState(lastConfirmedLiked, lastConfirmedCount);
+        }
+      }
+
       try {
-        await setLikeLive(item.id, nextLiked, currentLikeCount, confirmedCount);
+        await setLikeLive(item.id, lastConfirmedLiked, lastConfirmedCount, lastConfirmedCount);
       } catch (error) {
         console.warn('[Like] MastiBase saved the like status; live mirror update failed:', error);
       }
     } catch (error) {
       console.warn('[Like] Network error, maintaining local like toggle:', error);
+    } finally {
+      delete likeInFlightRef.current[mediaId];
     }
   };
 
   const openVideoComments = (item: any) => {
     setCurrentVideoItem(item);
     setShowComments(true);
-    if (item?.isSponsoredAd) {
-      try {
-        const raw = localStorage.getItem(`@masti_comments_${item.id}`);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            setVideoComments((previous) => ({ ...previous, [item.id]: parsed }));
-          }
-        }
-      } catch {}
-      return;
-    }
     const mediaId = String(item?.id ?? '').replace(/^db-/, '');
     if (!mediaId) return;
 
+    // Immediately load from localStorage so comments show instantaneously (no blank flash!)
+    try {
+      const raw = localStorage.getItem(`@masti_comments_${mediaId}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const cachedComments = deduplicateComments(parsed);
+          setVideoComments((previous) => {
+            const next = { ...previous };
+            getLikeIdAliases(item.id).forEach((k) => {
+              next[k] = cachedComments;
+            });
+            return next;
+          });
+        }
+      }
+    } catch {}
+
+    if (item?.isSponsoredAd) {
+      return;
+    }
+
     void getMastiBaseComments(mediaId).then(async (comments) => {
-      setVideoComments((previous) => ({ ...previous, [item.id]: comments }));
+      const cleanComments = deduplicateComments(comments);
+      getLikeIdAliases(item.id).forEach((k) => {
+        commentsLoadedFromServerRef.current[k] = true;
+      });
+      setVideoComments((previous) => {
+        const next = { ...previous };
+        getLikeIdAliases(item.id).forEach((k) => {
+          next[k] = cleanComments;
+        });
+        return next;
+      });
+      try {
+        localStorage.setItem(`@masti_comments_${mediaId}`, JSON.stringify(cleanComments));
+      } catch {}
       try {
         await setDoc(doc(db, 'videoInteractions', interactionDocId(item.id)), {
           videoId: String(item.id),
-          comments,
+          comments: cleanComments,
           updatedAt: serverTimestamp(),
         }, { merge: true });
       } catch (error) {
@@ -17442,7 +18048,7 @@ useEffect(() => {
       // Double tap — cancel pending single-tap timer and trigger like
       clearTimeout(singleTapTimerRef.current);
       requireAuth(() => {
-        if (!likedVideos[item.id]) {
+        if (!resolveVideoLikedState(item, likedVideosRef.current)) {
           handleLike(item);
         }
         triggerBigHeart();
@@ -17475,36 +18081,33 @@ useEffect(() => {
   };
 
   const handleSave = async (item) => {
-    const actorId =
-      appAuth.currentUser?.email?.trim().toLowerCase() ||
-      appAuth.currentUser?.uid ||
-      userId ||
-      'default';
-    const userSocial = getUserSocialCache(actorId);
-    const isSaved = savedVideos[item.id] ?? userSocial.saved?.[item.id] ?? false;
-    const previousCount = saveCounts[item.id] ??
-      mastiBaseCount(item.social?.saves ?? item.saves) ?? 0;
-    const optimisticCount = Math.max(0, previousCount + (isSaved ? -1 : 1));
+    if (!item?.id) return;
+    const actorId = getLikeActorId();
+    const aliases = getLikeIdAliases(item.id);
     const mediaId = String(item?.id ?? '').replace(/^db-/, '');
+    const userSocial = getUserSocialCache(actorId);
+    const isSaved = resolveVideoSavedState(item, savedVideos);
+    const previousCount = resolveVideoSaveCount(item, saveCounts);
+    const optimisticCount = Math.max(0, previousCount + (isSaved ? -1 : 1));
     if (!actorId || !mediaId) {
       Alert.alert('Sign in required', 'MastiBase par video save karne ke liye sign in karein.');
       return;
     }
 
-    setSaveCounts(prev => ({ ...prev, [item.id]: optimisticCount }));
-    setSavedVideos(prev => ({
-      ...prev,
-      [item.id]: !isSaved,
-      ...(mediaId ? { [mediaId]: !isSaved, [`db-${mediaId}`]: !isSaved } : {}),
-    }));
+    setSaveCounts(prev => {
+      const next = { ...prev };
+      aliases.forEach((k) => { next[k] = optimisticCount; });
+      return next;
+    });
+    setSavedVideos(prev => {
+      const next = { ...prev };
+      aliases.forEach((k) => { next[k] = !isSaved; });
+      return next;
+    });
 
     const cache = getUserSocialCache(actorId);
     cache.saved = cache.saved || {};
-    cache.saved[item.id] = !isSaved;
-    if (mediaId) {
-      cache.saved[mediaId] = !isSaved;
-      cache.saved[`db-${mediaId}`] = !isSaved;
-    }
+    aliases.forEach((k) => { cache.saved[k] = !isSaved; });
     saveUserSocialCache(actorId, cache);
 
     if (!isSaved) {
@@ -17530,18 +18133,24 @@ useEffect(() => {
       const confirmedSaved = typeof response.isBookmarked === 'boolean'
         ? response.isBookmarked
         : !isSaved;
-      const confirmedCount = mastiBaseCount(response.savesCount) ?? optimisticCount;
-      setSavedVideos(prev => ({
-        ...prev,
-        [item.id]: confirmedSaved,
-        ...(mediaId ? { [mediaId]: confirmedSaved, [`db-${mediaId}`]: confirmedSaved } : {}),
-      }));
-      setSaveCounts(prev => ({ ...prev, [item.id]: confirmedCount }));
+      const confirmedCount =
+        mastiBaseCount(response.savesCount) !== undefined && mastiBaseCount(response.savesCount) > 0
+          ? mastiBaseCount(response.savesCount)
+          : optimisticCount;
+      setSavedVideos(prev => {
+        const next = { ...prev };
+        aliases.forEach((k) => { next[k] = confirmedSaved; });
+        return next;
+      });
+      setSaveCounts(prev => {
+        const next = { ...prev };
+        aliases.forEach((k) => { next[k] = confirmedCount; });
+        return next;
+      });
 
       const updatedCache = getUserSocialCache(actorId);
       updatedCache.saved = updatedCache.saved || {};
-      updatedCache.saved[item.id] = confirmedSaved;
-      if (mediaId) updatedCache.saved[mediaId] = confirmedSaved;
+      aliases.forEach((k) => { updatedCache.saved[k] = confirmedSaved; });
       saveUserSocialCache(actorId, updatedCache);
 
       try {
@@ -17602,7 +18211,7 @@ useEffect(() => {
       if (action === 'like') {
         bridge.requireAuth(() => bridge.handleLike(item));
       } else if (action === 'comment') {
-        bridge.requireAuth(() => bridge.openVideoComments(item));
+        bridge.openVideoComments(item);
       } else if (action === 'save') {
         bridge.requireAuth(() => bridge.handleSave(item));
       } else if (action === 'share') {
@@ -24342,10 +24951,7 @@ const FiltersModal = () => {
               fsVideo.published_at ??
               fsVideo.timestamp;
             const fsViews = viewCounts[fsVideo.id] ?? fsVideo.views ?? fsVideo.social?.views ?? 0;
-            const fsLikes =
-              liveLikeCounts[fsVideo.id] ??
-              mastiBaseCount(fsVideo.social?.likes ?? fsVideo.likes) ??
-              0;
+            const fsLikes = resolveVideoLikeCount(fsVideo, liveLikeCounts);
             const fsComments = Math.max(
               (videoComments[fsVideo.id] || []).length,
               mastiBaseCount(fsVideo.social?.comments ?? fsVideo.comments) ?? 0,
@@ -24470,18 +25076,12 @@ const FiltersModal = () => {
                 {(() => {
                   const userKey = appAuth.currentUser?.email?.toLowerCase() || appAuth.currentUser?.uid || 'guest';
                   const userSocial = getUserSocialCache(userKey);
-                  const fsIsLiked = likedVideos[fsVideo.id] ?? userSocial.liked?.[fsVideo.id] ?? (fsVideo.isLiked === true);
-                  const fsIsSaved = savedVideos[fsVideo.id] ?? userSocial.saved?.[fsVideo.id] ?? ((fsVideo.isSaved === true) || (fsVideo.isBookmarked === true));
-                  const fsCommentCount = Math.max(
-                    (videoComments[fsVideo.id] || []).length,
-                    mastiBaseCount(fsVideo.social?.comments ?? fsVideo.comments) ?? 0,
-                  );
-                  const fsShareCount = shareCounts[fsVideo.id] ??
-                    mastiBaseCount(fsVideo.social?.shares) ?? fsVideo.shares ?? 0;
-                  const fsSaveCount = saveCounts[fsVideo.id] ??
-                    mastiBaseCount(fsVideo.social?.saves) ?? fsVideo.saves ?? 0;
-                  const fsLikeCount = liveLikeCounts[fsVideo.id] ??
-                    mastiBaseCount(fsVideo.social?.likes) ?? fsVideo.likes ?? 0;
+                  const fsIsLiked = resolveVideoLikedState(fsVideo, likedVideos);
+                  const fsIsSaved = resolveVideoSavedState(fsVideo, savedVideos);
+                  const fsCommentCount = resolveVideoCommentCount(fsVideo, videoComments);
+                  const fsShareCount = resolveVideoShareCount(fsVideo, shareCounts);
+                  const fsSaveCount = resolveVideoSaveCount(fsVideo, saveCounts);
+                  const fsLikeCount = resolveVideoLikeCount(fsVideo, liveLikeCounts);
                   return (
                 <View style={{
                   position: 'absolute', right: 10, bottom: 120,
@@ -24543,7 +25143,7 @@ const FiltersModal = () => {
                   </TouchableOpacity>
 
                   {/* Comment — button always works, count only if not hidden or viewer is owner */}
-                  <TouchableOpacity style={{ alignItems: 'center' }} onPress={() => requireAuth(() => openVideoComments(fsVideo))}>
+                  <TouchableOpacity style={{ alignItems: 'center' }} onPress={() => openVideoComments(fsVideo)}>
                     <Ionicons name="chatbubble-ellipses" size={32} color="#ffffff" />
                     {(!fsVideo.hideComments || isVideoOwnedByCurrentUser(fsVideo)) && (
                       <Text style={{ color: '#fff', fontSize: 12, marginTop: 3, fontWeight: '600' }}>{fsCommentCount}</Text>
@@ -25249,7 +25849,7 @@ setShowCamera(true);
                 <View style={{ width: 32 }} />
                 <Text style={styles.commentTitle}>
                   {(() => {
-                    const cnt = (videoComments[currentVideoItem?.id] || []).length;
+                    const cnt = resolveVideoCommentList(currentVideoItem?.id, videoComments).length;
                     return cnt === 1 ? '1 comment' : `${cnt} comments`;
                   })()}
                 </Text>
@@ -25265,8 +25865,8 @@ setShowCamera(true);
             <View style={{ flex: 1, position: 'relative' }} {...commentsPTR.pullHandlers}>
               <PullToRefreshIndicator phase={commentsPTR.phase} progress={commentsPTR.progress} top={26} />
               <FlatList
-                data={videoComments[currentVideoItem?.id] || []}
-                keyExtractor={(item) => item.id}
+                data={resolveVideoCommentList(currentVideoItem?.id, videoComments)}
+                keyExtractor={(item, index) => item.id || `comment-${index}`}
                 ListEmptyComponent={() => (
                   <View style={styles.commentEmptyState}>
                     <View style={styles.commentEmptyIconCircle}>
@@ -25276,34 +25876,55 @@ setShowCamera(true);
                     <Text style={styles.commentEmptySubtitle}>Be the first to say something!</Text>
                   </View>
                 )}
-                renderItem={({ item }) => commentsPTR.refreshing ? null : (
-                  <View style={[styles.commentItem, item.isReply && styles.commentReply]}>
-                    <Image source={{ uri: item.profilePic || '/assets/aistudio/IMG_20261104_231552_36f534da.jpg' }} style={styles.commentAvatar} />
-                    <View style={styles.commentBody}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' }}>
-                        <Text style={styles.commentUsername}>{item.username}</Text>
-                        {isCreatorVerified(item) && <VerifiedBadge size={14} />}
-                        <Text style={styles.commentTime}> {item.time}</Text>
-                        {item.authorBadge && <Text style={styles.authorBadge}> · {item.authorBadge}</Text>}
+                renderItem={({ item }) => {
+                  if (commentsPTR.refreshing) return null;
+                  const avatarUri = resolveCommentAvatar(item);
+                  const displayName = resolveCommentDisplayName(item);
+                  const commentBodyText = resolveCommentText(item);
+                  const commentTimeText = formatCommentTime(item.time || item.createdAt);
+
+                  return (
+                    <View style={[styles.commentItem, item.isReply && styles.commentReply]}>
+                      {avatarUri ? (
+                        <Image
+                          source={{ uri: avatarUri }}
+                          style={styles.commentAvatar}
+                          resizeMode="cover"
+                        />
+                      ) : (
+                        <View style={[styles.commentAvatar, { backgroundColor: '#27272a', alignItems: 'center', justifyContent: 'center' }]}>
+                          <Ionicons name="person" size={16} color="#a1a1aa" />
+                        </View>
+                      )}
+                      <View style={styles.commentBody}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' }}>
+                          <Text style={styles.commentUsername}>{displayName}</Text>
+                          {isCreatorVerified(item) && <VerifiedBadge size={14} />}
+                          <Text style={styles.commentTime}> {commentTimeText}</Text>
+                          {item.authorBadge && <Text style={styles.authorBadge}> · {item.authorBadge}</Text>}
+                        </View>
+                        <Text style={styles.commentText}>{commentBodyText}</Text>
+                        <TouchableOpacity onPress={() => setCommentText(`@${displayName} `)}>
+                          <Text style={styles.replyBtn}>Reply</Text>
+                        </TouchableOpacity>
                       </View>
-                      <Text style={styles.commentText}>{item.comment}</Text>
-                      <TouchableOpacity onPress={() => setCommentText(`@${item.username} `)}>
-                        <Text style={styles.replyBtn}>Reply</Text>
+                      <TouchableOpacity style={styles.commentLike} onPress={() => {
+                        setVideoComments(prev => ({
+                          ...prev,
+                          [currentVideoItem?.id]: (prev[currentVideoItem?.id] || []).map(cm => {
+                            if (cm.id !== item.id) return cm;
+                            const nextLiked = !cm.isLiked;
+                            const nextLikes = Math.max(0, (Number(cm.likes) || 0) + (nextLiked ? 1 : -1));
+                            return { ...cm, isLiked: nextLiked, likes: nextLikes };
+                          }),
+                        }));
+                      }}>
+                        <Ionicons name={item.isLiked || item.likes > 0 ? "heart" : "heart-outline"} size={16} color={item.isLiked ? "#FE2C55" : "#71717a"} />
+                        {item.likes > 0 && <Text style={styles.likeCount}>{item.likes}</Text>}
                       </TouchableOpacity>
                     </View>
-                    <TouchableOpacity style={styles.commentLike} onPress={() => {
-                      setVideoComments(prev => ({
-                        ...prev,
-                        [currentVideoItem?.id]: (prev[currentVideoItem?.id] || []).map(cm =>
-                          cm.id === item.id ? { ...cm, likes: (cm.likes || 0) + 1 } : cm
-                        ),
-                      }));
-                    }}>
-                      <Ionicons name={item.likes > 0 ? "heart" : "heart-outline"} size={16} color={item.likes > 0 ? "#FE2C55" : "#71717a"} />
-                      {item.likes > 0 && <Text style={styles.likeCount}>{item.likes}</Text>}
-                    </TouchableOpacity>
-                  </View>
-                )}
+                  );
+                }}
                 style={styles.commentList}
                 keyboardShouldPersistTaps="always"
                 keyboardDismissMode="none"
@@ -25360,54 +25981,128 @@ setShowCamera(true);
                     disabled={!commentText.trim()}
                     activeOpacity={0.8}
                     onPress={() => {
-                      if (commentText.trim()) {
+                      if (commentText.trim() && !isSubmittingCommentRef.current) {
+                        isSubmittingCommentRef.current = true;
                         const textToSave = commentText.trim();
                         const videoId = currentVideoItem?.id;
+                        const curUser = appAuth.currentUser;
                         const actorId =
-                          appAuth.currentUser?.email?.trim().toLowerCase() ||
-                          appAuth.currentUser?.uid;
+                          curUser?.email?.trim().toLowerCase() ||
+                          curUser?.uid ||
+                          '';
                         const mediaId = String(videoId ?? '').replace(/^db-/, '');
                         if (!actorId || !mediaId) {
+                          isSubmittingCommentRef.current = false;
                           requireAuth(() => {});
                           return;
                         }
-                        const newCmt = { id: Date.now().toString(), username: name || actorId, profilePic: profileImage || '', comment: textToSave, time: 'now', likes: 0 };
+
+                        const userDp =
+                          profileImage ||
+                          curUser?.photoURL ||
+                          (curUser?.uid ? localStorage.getItem(`@masti_profile_dp_${curUser.uid}`) : null) ||
+                          (curUser?.uid && localStorage.getItem('@masti_last_dp_uid') === curUser.uid
+                            ? localStorage.getItem('@masti_saved_profile_dp')
+                            : null) ||
+                          '';
+                        const cleanUserDp = userDp && !userDp.includes('IMG_20261104_231552_36f534da') && !/dicebear|bottts|robohash/i.test(userDp) ? userDp : '';
+
+                        const isMasterAdmin = isMasterCreatorAdminIdentity(actorId, curUser?.email);
+                        const resolvedAvatar = isMasterAdmin
+                          ? resolveMasterAdminAvatar(cleanUserDp, readMasterAdminPermanentProfile().profileImage)
+                          : cleanUserDp;
+
+                        const resolvedName = isMasterAdmin
+                          ? MASTER_CREATOR_ADMIN_DISPLAY_NAME
+                          : (cleanDisplayName(name) || curUser?.displayName || (actorId && !actorId.includes('@') ? actorId : actorId?.split('@')?.[0]) || 'User');
+
+                        const newCmt = {
+                          id: `c_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+                          videoId: String(videoId),
+                          userId: actorId,
+                          username: resolvedName,
+                          userName: resolvedName,
+                          name: resolvedName,
+                          displayName: resolvedName,
+                          profilePic: resolvedAvatar,
+                          userAvatar: resolvedAvatar,
+                          avatar: resolvedAvatar,
+                          profileImage: resolvedAvatar,
+                          avatarUrl: resolvedAvatar,
+                          comment: textToSave,
+                          text: textToSave,
+                          time: 'now',
+                          createdAt: 'Just now',
+                          likes: 0,
+                          isLiked: false,
+                          isVerified: isMasterAdmin || isCreatorVerified({ userId: actorId, email: curUser?.email }),
+                        };
+
                         setVideoComments(prev => {
-                          const nextList = [...(prev[videoId] || []), newCmt];
+                          const aliases = getLikeIdAliases(videoId);
+                          const currentList = resolveVideoCommentList(videoId, prev);
+                          const nextList = deduplicateComments([...currentList, newCmt]);
                           if (currentVideoItem?.isSponsoredAd) {
                             try {
                               localStorage.setItem(`@masti_comments_${videoId}`, JSON.stringify(nextList));
                             } catch {}
                           }
-                          return {
-                            ...prev,
-                            [videoId]: nextList,
-                          };
+                          const next = { ...prev };
+                          aliases.forEach((k) => {
+                            next[k] = nextList;
+                          });
+                          return next;
                         });
                         setCommentText('');
+
                         if (currentVideoItem?.isSponsoredAd) {
+                          isSubmittingCommentRef.current = false;
                           return;
                         }
+
                         void (async () => {
                           try {
                             const response = normalizeMastiBaseActionResponse(await commentOnMastiBaseVideo({
                               mediaId,
                               userId: actorId,
-                              userName: name || actorId,
-                              userAvatar: profileImage || '',
+                              userName: resolvedName,
+                              userAvatar: resolvedAvatar,
                               comment: textToSave,
                             }));
                             if (response.success === false) {
                               throw new Error(response.error || 'MastiBase could not save this comment.');
                             }
+                            const serverComment = response?.comment && typeof response.comment === 'object'
+                              ? response.comment
+                              : null;
+                            const reconciledCmt = {
+                              ...newCmt,
+                              ...(serverComment?.id ? { id: String(serverComment.id) } : {}),
+                              ...(serverComment?.createdAt ? { createdAt: serverComment.createdAt } : {}),
+                            };
+                            setVideoComments(prev => {
+                              const aliases = getLikeIdAliases(videoId);
+                              const existing = resolveVideoCommentList(videoId, prev);
+                              const replaced = existing.map((cm) =>
+                                cm.id === newCmt.id ? reconciledCmt : cm,
+                              );
+                              const cleanList = deduplicateComments(replaced);
+                              const next = { ...prev };
+                              aliases.forEach((k) => {
+                                next[k] = cleanList;
+                              });
+                              return next;
+                            });
                             notifyVideoOwner(currentVideoItem, 'comment', { comment: textToSave }).catch(() => {});
-                            await appendVideoCommentLive(videoId, newCmt).catch(() => {});
+                            await appendVideoCommentLive(videoId, reconciledCmt).catch(() => {});
                           } catch (error) {
                             setVideoComments(prev => ({
                               ...prev,
                               [videoId]: (prev[videoId] || []).filter((comment) => comment.id !== newCmt.id),
                             }));
                             Alert.alert('Comment failed', error instanceof Error ? error.message : 'Comment save nahi ho saka.');
+                          } finally {
+                            isSubmittingCommentRef.current = false;
                           }
                         })();
                       }
@@ -26696,13 +27391,13 @@ setShowCamera(true);
   // ✅ Like aur Save alag - Instagram jaisa
   const renderVideoItem = useCallback(({ item, index, tabIsActive = true, tabKey = 'foryou' }: any) => {
     if (!item || !item.id) return null;
-    const userKey = appAuth.currentUser?.email?.toLowerCase() || appAuth.currentUser?.uid || 'guest';
+    const userKey = getLikeActorId();
     const userSocial = getUserSocialCache(userKey);
-    const isLiked = likedVideos[item.id] ?? userSocial.liked?.[item.id] ?? (item.isLiked === true);
+    const isLiked = resolveVideoLikedState(item, likedVideos);
     const isSaved = savedVideos[item.id] ?? userSocial.saved?.[item.id] ?? ((item.isSaved === true) || (item.isBookmarked === true));
 
     if (item.isSponsoredAd) {
-      const adLikes = liveLikeCounts[item.id] ?? item.likes ?? 0;
+      const adLikes = resolveVideoLikeCount(item, liveLikeCounts);
       const adComments = Math.max(
         (videoComments[item.id] || []).length,
         mastiBaseCount(item.comments) ?? 0,
@@ -26734,7 +27429,7 @@ setShowCamera(true);
             sharesCount: Number(adShares) || 0,
           }}
           onLike={() => requireAuth(() => handleLike(item))}
-          onComment={() => requireAuth(() => openVideoComments(item))}
+          onComment={() => openVideoComments(item)}
           onSave={() => requireAuth(() => handleSave(item))}
           onShare={() =>
             requireAuth(() => {
@@ -26777,10 +27472,7 @@ setShowCamera(true);
       item.published_at ??
       item.timestamp;
     const detailViews = viewCounts[item.id] ?? item.views ?? item.social?.views ?? 0;
-    const detailLikes =
-      liveLikeCounts[item.id] ??
-      mastiBaseCount(item.social?.likes ?? item.likes) ??
-      0;
+    const detailLikes = resolveVideoLikeCount(item, liveLikeCounts);
     const detailComments = Math.max(
       (videoComments[item.id] || []).length,
       mastiBaseCount(item.social?.comments ?? item.comments) ?? 0,
@@ -26910,8 +27602,7 @@ setShowCamera(true);
                 }
                 isLooping
                 isMuted={
-                  shouldShowFeedVideoState ||
-                  !feedVideoHasBeenReady ||
+                  displayedFeedVideoState === 'error' ||
                   Boolean(
                     shouldPlaySeparateSongAudio(item) &&
                     (typeof item.originalSoundVol === 'number' ? item.originalSoundVol : 0) === 0
@@ -26920,7 +27611,7 @@ setShowCamera(true);
                 useNativeControls={false}
                 rate={1.0}
                 volume={
-                  shouldShowFeedVideoState || !feedVideoHasBeenReady
+                  displayedFeedVideoState === 'error'
                     ? 0
                     : shouldPlaySeparateSongAudio(item)
                       ? Math.max(0, Math.min(1, (typeof item.originalSoundVol === 'number' ? item.originalSoundVol : 0) / 100))
@@ -27015,6 +27706,7 @@ setShowCamera(true);
                   if (!status.isLoaded || !tabIsActive || currentVideoIndex !== index || isFeedScreenHidden) return;
                   if (status.isPlaying || (status.positionMillis || 0) > 0) {
                     feedVideoStartedRef.current[item.id] = true;
+                    scheduleFeedVideoReady(item.id);
                   }
                   if (status.isBuffering) {
                     if (feedConnectivity === 'offline' && !isLocalVideo && feedVideoStartedRef.current[item.id]) {
@@ -27273,22 +27965,19 @@ setShowCamera(true);
             <Ionicons name={isLiked? "heart" : "heart-outline"} size={33} color={isLiked ? "#FE2C55" : "white"} />
             {(!item.hideLikes || isVideoOwnedByCurrentUser(item)) && (
               <Text style={[styles.actionText, { fontSize: 13, marginTop: 3, fontWeight: '700', textShadowColor: 'rgba(0,0,0,0.85)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 3 }]}>
-                {liveLikeCounts[item.id] ?? item.likes ?? 0}
+                {detailLikes}
               </Text>
             )}
           </TouchableOpacity>
 
           {/* Comment button always visible and tappable for everyone */}
-          <TouchableOpacity style={styles.actionItem} activeOpacity={0.8} onPress={() => requireAuth(() => openVideoComments(item))}>
+          <TouchableOpacity style={styles.actionItem} activeOpacity={0.8} onPress={() => openVideoComments(item)}>
             <View style={{ alignItems: 'center', justifyContent: 'center' }}>
               <Ionicons name="chatbubble-ellipses" size={31} color="#ffffff" />
             </View>
-            {(!item.hideComments || isVideoOwnedByCurrentUser(item)) && (
+             {(!item.hideComments || isVideoOwnedByCurrentUser(item)) && (
               <Text style={[styles.actionText, { fontSize: 13, marginTop: 3, fontWeight: '700', textShadowColor: 'rgba(0,0,0,0.85)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 3 }]}>
-                {Math.max(
-                  videoComments[item.id]?.length ?? 0,
-                  mastiBaseCount(item.social?.comments ?? item.comments) ?? 0,
-                )}
+                {resolveVideoCommentCount(item, videoComments)}
               </Text>
             )}
           </TouchableOpacity>
@@ -27298,7 +27987,7 @@ setShowCamera(true);
             <Ionicons name={isSaved ? "bookmark" : "bookmark-outline"} size={31} color="#ffffff" />
             {(!item.hideSaves || isVideoOwnedByCurrentUser(item)) && (
               <Text style={[styles.actionText, { fontSize: 13, marginTop: 3, fontWeight: '700', textShadowColor: 'rgba(0,0,0,0.85)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 3 }]}>
-                {saveCounts[item.id] ?? item.social?.saves ?? item.saves ?? 0}
+                {resolveVideoSaveCount(item, saveCounts)}
               </Text>
             )}
           </TouchableOpacity>
@@ -27308,7 +27997,7 @@ setShowCamera(true);
             <Ionicons name="paper-plane" size={30} color="white" />
             {(!item.hideShares || isVideoOwnedByCurrentUser(item)) && (
               <Text style={styles.actionText}>
-                {shareCounts[item.id] ?? item.social?.shares ?? item.shares ?? 0}
+                {resolveVideoShareCount(item, shareCounts)}
               </Text>
             )}
           </TouchableOpacity>
@@ -27334,13 +28023,17 @@ setShowCamera(true);
                 const hasAddedSong = Boolean(item.song && !isOwnOriginalSongPlaceholder(item.song, item.id));
                 const discImg = (hasAddedSong && item.song?.cover)
                   ? item.song.cover
-                  : (item.musicCover || item.song?.cover || item.profileImage || '/assets/aistudio/IMG_20261104_231552_36f534da.jpg');
-                return (
+                  : (item.musicCover || item.song?.cover || item.profileImage || '');
+                return discImg && !discImg.includes('IMG_20261104_231552_36f534da') ? (
                   <Image
                     source={{ uri: discImg }}
                     style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0 }}
                     resizeMode="cover"
                   />
+                ) : (
+                  <View style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, backgroundColor: '#1f1f23', alignItems: 'center', justifyContent: 'center' }}>
+                    <Ionicons name="musical-notes" size={20} color="#fff" />
+                  </View>
                 );
               })()}
               {/* Subtle contrast overlay */}
@@ -27586,7 +28279,7 @@ setShowCamera(true);
     const secondaryText = isDarkTheme ? '#aaa' : '#606068';
     const handle = String(item.user || item.userId || item.name || 'Masti Creator');
     const previewImage = item.thumbnail || item.profileImage || '';
-    const likeCount = liveLikeCounts[item.id] ?? item.likes ?? 0;
+    const likeCount = resolveVideoLikeCount(item, liveLikeCounts);
     const commentCount = Math.max(
       videoComments[item.id]?.length ?? 0,
       mastiBaseCount(item.social?.comments ?? item.comments) ?? 0,
@@ -30792,7 +31485,7 @@ setShowCamera(true);
         const perAcc = currentUid ? localStorage.getItem(`@masti_profile_dp_${currentUid}`) : null;
         if (perAcc && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(perAcc)) return perAcc;
         const lastDpUid = localStorage.getItem('@masti_last_dp_uid') || '';
-        if (!currentUid || !lastDpUid || lastDpUid === currentUid) {
+        if (currentUid && lastDpUid === currentUid) {
           const s = localStorage.getItem('@masti_saved_profile_dp');
           if (s && !/dicebear|bottts|robohash|mb_avatar_1794937509074_6edfe27c/i.test(s)) return s;
         }
@@ -30908,15 +31601,18 @@ setShowCamera(true);
     const liveSelectedProfileCounts =
       !isOwnProfile &&
       selectedProfileCounts?.userId &&
-      normalizedIdentity(selectedProfileCounts.userId) === profileCountIdentity
+      (
+        normalizedIdentity(selectedProfileCounts.userId) === profileCountIdentity ||
+        (Array.isArray(selectedProfileCounts.aliases) && selectedProfileCounts.aliases.includes(profileCountIdentity))
+      )
         ? selectedProfileCounts
         : null;
     const displayedFollowerCount = isOwnProfile
-      ? ownFollowers
-      : liveSelectedProfileCounts?.followers ?? displayUser?.followers ?? 0;
+      ? followersList.length
+      : (liveSelectedProfileCounts ? liveSelectedProfileCounts.followers : selectedProfileFollowersList.length);
     const displayedFollowingCount = isOwnProfile
-      ? ownFollowingCount ?? followingUsers.length
-      : liveSelectedProfileCounts?.following ?? displayUser?.following ?? 0;
+      ? followingUsers.length
+      : (liveSelectedProfileCounts ? liveSelectedProfileCounts.following : selectedProfileFollowingList.length);
 
     const profileUserId = displayUser?.user || displayUser?.userId;
     const profileHandleKey = normalizedIdentity(profileUserId);
@@ -30953,7 +31649,9 @@ setShowCamera(true);
     const visibleProfileVideos = profileVideos;
 
     // Liked/Saved sirf apne profile mein dikhao — dusre ke profile mein nahi
-    const userLikedVideos = isOwnProfile ? videos.filter(v => likedVideos[v.id]) : [];
+    const userLikedVideos = isOwnProfile
+      ? videos.filter((v) => resolveVideoLikedState(v, likedVideos))
+      : [];
     const userSavedVideos = isOwnProfile
       ? dedupeVideoItems([
           ...videos.filter((v) => {

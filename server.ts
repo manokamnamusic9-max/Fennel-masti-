@@ -37,6 +37,9 @@ app.use('/api', (req, res, next) => {
 const DATA_DIR = path.resolve('data');
 const CHAT_FILE = path.join(DATA_DIR, 'chats.json');
 const FOLLOWS_FILE = path.join(DATA_DIR, 'follows.json');
+const FOLLOW_TOMBSTONES_FILE = path.join(DATA_DIR, 'follows_tombstones.json');
+const COMMENTS_FILE = path.join(DATA_DIR, 'comments.json');
+const VIDEO_SOCIAL_FILE = path.join(DATA_DIR, 'video_social.json');
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -305,13 +308,126 @@ const isSelfFollowRecord = (rec: Partial<FollowStoreRecord>): boolean => {
   return tList.some((k) => fSet.has(k));
 };
 
+const isGenericFollowAlias = (val: unknown): boolean => {
+  const s = normFollowKey(val);
+  return (
+    !s ||
+    s === 'usr_anonymous' ||
+    s === 'anonymous' ||
+    s === 'guest' ||
+    s === 'user' ||
+    s === 'creator' ||
+    s === 'someone' ||
+    s === 'unknown' ||
+    s === 'masti user' ||
+    s === 'masti creator' ||
+    s === 'new user' ||
+    s === 'newuser' ||
+    /^fol_[a-z0-9]+$/i.test(s)
+  );
+};
+
+const isGenericAnonymousFollowRecord = (rec: Partial<FollowStoreRecord>): boolean => {
+  const fKeys = [
+    ...(rec.followerAliases ?? []),
+    rec.followerId,
+    rec.followerUserId,
+    rec.followerEmail,
+    rec.followerUid,
+    rec.followerName,
+  ]
+    .map(normFollowKey)
+    .filter((k) => Boolean(k) && !isGenericFollowAlias(k));
+  const tKeys = [
+    ...(rec.followeeAliases ?? []),
+    rec.followeeId,
+    rec.followeeBackendId,
+    rec.followeeEmail,
+    rec.followeeName,
+  ]
+    .map(normFollowKey)
+    .filter((k) => Boolean(k) && !isGenericFollowAlias(k));
+  return fKeys.length === 0 || tKeys.length === 0;
+};
+
+interface FollowTombstone {
+  followerAliases: string[];
+  followeeAliases: string[];
+  unfollowedAt: number;
+}
+
+const loadFollowTombstones = (): FollowTombstone[] => {
+  try {
+    if (fs.existsSync(FOLLOW_TOMBSTONES_FILE)) {
+      const raw = fs.readFileSync(FOLLOW_TOMBSTONES_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (t) =>
+            t &&
+            Array.isArray(t.followerAliases) &&
+            t.followerAliases.length > 0 &&
+            Array.isArray(t.followeeAliases) &&
+            t.followeeAliases.length > 0,
+        );
+      }
+    }
+  } catch (err) {
+    console.warn('[Server] Could not read follow tombstones:', err);
+  }
+  return [];
+};
+
+const saveFollowTombstones = (list: FollowTombstone[]) => {
+  try {
+    fs.writeFileSync(FOLLOW_TOMBSTONES_FILE, JSON.stringify(list, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('[Server] Could not save follow tombstones:', err);
+  }
+};
+
+let followTombstones: FollowTombstone[] = loadFollowTombstones();
+
+const isTombstonedFollowPair = (fKeys: string[], tKeys: string[]): boolean => {
+  if (fKeys.length === 0 || tKeys.length === 0 || followTombstones.length === 0) return false;
+  const fSet = new Set(fKeys.map(normFollowKey).filter(Boolean));
+  const tSet = new Set(tKeys.map(normFollowKey).filter(Boolean));
+  return followTombstones.some(
+    (t) =>
+      t.followerAliases.some((a) => fSet.has(normFollowKey(a))) &&
+      t.followeeAliases.some((a) => tSet.has(normFollowKey(a))),
+  );
+};
+
 const loadFollowsStore = (): FollowStoreRecord[] => {
   try {
     if (fs.existsSync(FOLLOWS_FILE)) {
       const raw = fs.readFileSync(FOLLOWS_FILE, 'utf-8');
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return parsed.filter((r) => r && typeof r === 'object' && !isSelfFollowRecord(r));
+        return parsed.filter((r) => {
+          if (!r || typeof r !== 'object' || isSelfFollowRecord(r) || isGenericAnonymousFollowRecord(r)) {
+            return false;
+          }
+          const fKeys = [
+            ...(r.followerAliases ?? []),
+            r.followerUserId,
+            r.followerId,
+            r.followerEmail,
+            r.followerUid,
+          ]
+            .map(normFollowKey)
+            .filter(Boolean);
+          const tKeys = [
+            ...(r.followeeAliases ?? []),
+            r.followeeId,
+            r.followeeBackendId,
+            r.followeeEmail,
+          ]
+            .map(normFollowKey)
+            .filter(Boolean);
+          return !isTombstonedFollowPair(fKeys, tKeys);
+        });
       }
     }
   } catch (err) {
@@ -322,7 +438,7 @@ const loadFollowsStore = (): FollowStoreRecord[] => {
 
 const saveFollowsStore = (records: FollowStoreRecord[]) => {
   try {
-    const clean = records.filter((r) => r && !isSelfFollowRecord(r));
+    const clean = records.filter((r) => r && !isSelfFollowRecord(r) && !isGenericAnonymousFollowRecord(r));
     fs.writeFileSync(FOLLOWS_FILE, JSON.stringify(clean, null, 2), 'utf-8');
   } catch (err) {
     console.warn('[Server] Could not save follows store:', err);
@@ -563,6 +679,147 @@ const findDirectoryUserByAliases = (aliases: string[]): DirectoryUserRecord | un
   return Object.values(usersDirectory).find((u) =>
     u.aliases.some((a) => set.has(normalizeId(a))) || set.has(normalizeId(u.primaryId)),
   );
+};
+
+// ── Persistent Comments & Video Social Store ──────────────────────────────
+interface ServerCommentRecord {
+  id: string;
+  videoId: string;
+  userId: string;
+  userName: string;
+  username?: string;
+  name?: string;
+  displayName?: string;
+  userAvatar: string;
+  profilePic?: string;
+  avatar?: string;
+  comment: string;
+  text?: string;
+  likes: number;
+  time: string;
+  createdAt: string;
+  timestamp: number;
+  isVerified?: boolean;
+}
+
+interface VideoSocialRecord {
+  likes: number;
+  comments: number;
+  likedUsers?: string[];
+  updatedAt: number;
+}
+
+const loadCommentsStore = (): Record<string, ServerCommentRecord[]> => {
+  try {
+    if (fs.existsSync(COMMENTS_FILE)) {
+      const raw = fs.readFileSync(COMMENTS_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    }
+  } catch (err) {
+    console.warn('[Server] Could not read comments store:', err);
+  }
+  return {};
+};
+
+const saveCommentsStore = (s: Record<string, ServerCommentRecord[]>) => {
+  try {
+    fs.writeFileSync(COMMENTS_FILE, JSON.stringify(s, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('[Server] Could not save comments store:', err);
+  }
+};
+
+let commentsStore: Record<string, ServerCommentRecord[]> = loadCommentsStore();
+
+const loadVideoSocialStore = (): Record<string, VideoSocialRecord> => {
+  try {
+    if (fs.existsSync(VIDEO_SOCIAL_FILE)) {
+      const raw = fs.readFileSync(VIDEO_SOCIAL_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    }
+  } catch (err) {
+    console.warn('[Server] Could not read video social store:', err);
+  }
+  return {};
+};
+
+const saveVideoSocialStore = (s: Record<string, VideoSocialRecord>) => {
+  try {
+    fs.writeFileSync(VIDEO_SOCIAL_FILE, JSON.stringify(s, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('[Server] Could not save video social store:', err);
+  }
+};
+
+let videoSocialStore: Record<string, VideoSocialRecord> = loadVideoSocialStore();
+
+const enrichCommentWithLatestAuthorInfo = (comment: ServerCommentRecord): ServerCommentRecord => {
+  const isAdmin =
+    isAdminIdentity(comment.userId) ||
+    isAdminIdentity(comment.userName) ||
+    isAdminIdentity(comment.name);
+  if (isAdmin) {
+    return {
+      ...comment,
+      userName: ADMIN_DISPLAY_NAME,
+      username: ADMIN_DISPLAY_NAME,
+      name: ADMIN_DISPLAY_NAME,
+      displayName: ADMIN_DISPLAY_NAME,
+      userAvatar: ADMIN_AVATAR,
+      profilePic: ADMIN_AVATAR,
+      avatar: ADMIN_AVATAR,
+      isVerified: true,
+    };
+  }
+
+  const authorAliases = [
+    comment.userId,
+    comment.userName,
+    comment.username,
+    comment.name,
+    comment.displayName,
+    ...(comment.userId?.includes('@')
+      ? [comment.userId.toLowerCase(), comment.userId.split('@')[0]]
+      : []),
+  ].filter(Boolean) as string[];
+
+  const dirUser = findDirectoryUserByAliases(authorAliases);
+  const cleanDirAvatar =
+    dirUser?.avatar && !dirUser.avatar.includes('IMG_20261104_231552_36f534da')
+      ? dirUser.avatar
+      : '';
+  const cleanSnapshotAvatar =
+    comment.userAvatar || comment.profilePic || comment.avatar || '';
+  const finalAvatar = cleanDirAvatar || cleanSnapshotAvatar;
+
+  const finalName =
+    dirUser?.name && !PLACEHOLDER_USER_KEYS.has(dirUser.name.toLowerCase())
+      ? dirUser.name
+      : comment.userName ||
+        comment.username ||
+        comment.name ||
+        dirUser?.userId ||
+        comment.userId ||
+        'User';
+
+  const isVerified =
+    dirUser?.isVerified !== undefined
+      ? dirUser.isVerified
+      : Boolean(comment.isVerified);
+
+  return {
+    ...comment,
+    userName: finalName,
+    username: finalName,
+    name: finalName,
+    displayName: finalName,
+    userAvatar: finalAvatar,
+    profilePic: finalAvatar,
+    avatar: finalAvatar,
+    isVerified,
+  };
 };
 
 const enrichFollowRecordFromDirectory = (rec: FollowStoreRecord): FollowStoreRecord => {
@@ -1619,6 +1876,8 @@ interface ServerDismissedNotifSignature {
   videoId: string;
   comment: string;
   actors: string[];
+  recipients?: string[];
+  dismissedAt?: number;
   title?: string;
   message?: string;
 }
@@ -1649,17 +1908,18 @@ const buildServerDismissSig = (n: any): ServerDismissedNotifSignature | null => 
   if (type === 'chat' || type === 'direct_chat_message') return null;
   const videoId = type === 'follow' ? '' : normalizeServerNotifVideoId(n.videoId || n.mediaId);
   const comment = type === 'comment' ? normalizeServerNotifComment(n.comment || n.message) : '';
+  const recipients = collectNotificationRecipientKeys(n);
+  const recipientSet = new Set(recipients);
   const actors = expandServerNotifTokens([
     n.actorId,
     n.senderId,
     n.fromUserId,
-    n.userId,
     n.actorName,
     n.senderName,
     n.fromUserName,
     n.userName,
     ...(Array.isArray(n.senderAliases) ? n.senderAliases : []),
-  ]);
+  ]).filter((a) => !recipientSet.has(a));
   const title = String(n.title || '').trim().toLowerCase();
   const message = String(n.message || '').trim().toLowerCase();
   const isNonSocial = !SOCIAL_SERVER_NOTIF_TYPES.has(type);
@@ -1669,6 +1929,7 @@ const buildServerDismissSig = (n: any): ServerDismissedNotifSignature | null => 
     videoId,
     comment,
     actors,
+    ...(recipients.length > 0 ? { recipients } : {}),
     ...(isNonSocial ? { title, message } : {}),
   };
 };
@@ -1730,8 +1991,12 @@ const isServerNotifDismissed = (n: any): boolean => {
   const sig = buildServerDismissSig(n);
   if (!sig) return false;
   const isNonSocial = !SOCIAL_SERVER_NOTIF_TYPES.has(sig.type);
+  const createdAtMs = Date.parse(String(n.createdAt || '')) || 0;
   return dismissedNotificationsStore.signatures.some((s) => {
     if (!s || s.type !== sig.type) return false;
+    if (typeof s.dismissedAt === 'number' && createdAtMs > s.dismissedAt + 1500) {
+      return false;
+    }
     if (isNonSocial) {
       if (sig.title || sig.message) {
         return s.title === sig.title && s.message === sig.message;
@@ -1741,6 +2006,15 @@ const isServerNotifDismissed = (n: any): boolean => {
     }
     if (sig.type !== 'follow' && s.videoId !== sig.videoId) return false;
     if (sig.type === 'comment' && s.comment !== sig.comment) return false;
+    if (
+      Array.isArray(s.recipients) &&
+      s.recipients.length > 0 &&
+      Array.isArray(sig.recipients) &&
+      sig.recipients.length > 0 &&
+      !sig.recipients.some((r) => s.recipients!.includes(r))
+    ) {
+      return false;
+    }
     if (sig.actors.length === 0 || !Array.isArray(s.actors) || s.actors.length === 0) return false;
     return sig.actors.some((a) => s.actors.includes(a));
   });
@@ -1772,6 +2046,130 @@ const saveNotificationsStore = (records: StoredNotificationRecord[]) => {
 };
 
 let notificationsStore: StoredNotificationRecord[] = loadNotificationsStore();
+
+const createServerFollowNotificationFromRecord = (
+  rawRec: FollowStoreRecord,
+  options?: { force?: boolean; pushLive?: boolean },
+): StoredNotificationRecord | null => {
+  const rec = enrichFollowRecordFromDirectory(rawRec);
+  if (isSelfFollowRecord(rec) || isGenericAnonymousFollowRecord(rec)) return null;
+
+  const senderAliases = expandServerNotifTokens([
+    rec.followerUserId,
+    rec.followerId,
+    rec.followerEmail,
+    rec.followerUid,
+    ...(rec.followerAliases ?? []),
+  ]);
+  const recipientAliases = expandServerNotifTokens([
+    rec.followeeId,
+    rec.followeeBackendId,
+    rec.followeeEmail,
+    ...(rec.followeeAliases ?? []),
+  ]);
+  if (senderAliases.length === 0 || recipientAliases.length === 0) return null;
+  const senderSet = new Set(senderAliases);
+  if (recipientAliases.some((r) => senderSet.has(r))) return null;
+
+  const cleanSender = normNotifKey(rec.followerUserId || rec.followerId || senderAliases[0]);
+  const cleanRecipient = normNotifKey(rec.followeeBackendId || rec.followeeId || recipientAliases[0]);
+  const displaySender =
+    String(
+      !isGenericFollowLabel(rec.followerName, rec.followerId)
+        ? rec.followerName
+        : rec.followerId || `@${cleanSender}`,
+    ).trim() || `@${cleanSender}`;
+  const senderAvatar = String(rec.followerPic || '').trim();
+  const createdAt = String(rec.updatedAt || rec.createdAt || new Date().toISOString());
+
+  const existing = notificationsStore.find((n) => {
+    const nType = normalizeServerNotifType(n.type || (n as any).notificationType);
+    if (nType !== 'follow') return false;
+    const nSenders = collectNotificationSenderKeys(n);
+    const nRecipients = collectNotificationRecipientKeys(n);
+    return (
+      nSenders.some((s) => senderSet.has(s)) &&
+      nRecipients.some((r) => recipientAliases.includes(r))
+    );
+  });
+
+  if (existing) {
+    const existingAgeMs = Date.now() - (Date.parse(String(existing.createdAt || '')) || 0);
+    if (!options?.force || (existingAgeMs >= 0 && existingAgeMs < 15000)) {
+      return null;
+    }
+    notificationsStore = notificationsStore.filter((n) => n !== existing);
+  }
+
+  const candidateForDismissCheck = {
+    type: 'follow',
+    senderId: cleanSender,
+    senderAliases,
+    senderName: displaySender,
+    recipientId: cleanRecipient,
+    recipientAliases,
+    createdAt,
+  };
+  if (!options?.force && isServerNotifDismissed(candidateForDismissCheck)) {
+    return null;
+  }
+
+  const notificationId = `notif_follow_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+  const record: StoredNotificationRecord = {
+    notificationId,
+    id: notificationId,
+    recipientId: cleanRecipient || recipientAliases[0],
+    recipientAliases,
+    videoOwnerId: cleanRecipient || recipientAliases[0],
+    senderId: cleanSender || senderAliases[0],
+    senderAliases,
+    senderName: displaySender,
+    senderAvatar,
+    fromUserId: `@${cleanSender || senderAliases[0]}`,
+    fromUserName: displaySender,
+    fromProfilePic: senderAvatar,
+    avatar: senderAvatar,
+    profilePic: senderAvatar,
+    type: 'follow',
+    videoId: '',
+    videoThumbnail: '',
+    comment: '',
+    title: `${displaySender} started following you`,
+    message: 'started following you',
+    isRead: false,
+    read: false,
+    createdAt,
+  };
+
+  notificationsStore.unshift(record);
+  if (notificationsStore.length > 1000) {
+    notificationsStore = notificationsStore.slice(0, 1000);
+  }
+  saveNotificationsStore(notificationsStore);
+
+  if (options?.pushLive) {
+    const notifiedSockets = new Set<Response>();
+    recipientAliases.forEach((alias) => {
+      const clients = sseListeners.get(alias);
+      if (!clients) return;
+      clients.forEach((clientRes) => {
+        if (notifiedSockets.has(clientRes)) return;
+        notifiedSockets.add(clientRes);
+        try {
+          clientRes.write(`data: ${JSON.stringify({ type: 'new_notification', notification: record })}\n\n`);
+        } catch {
+          clients.delete(clientRes);
+        }
+      });
+    });
+  }
+
+  return record;
+};
+
+followsStore.forEach((rec) => {
+  createServerFollowNotificationFromRecord(rec, { pushLive: false });
+});
 
 app.get('/api/notifications/stream', (req: Request, res: Response) => {
   const rawAliases = String(req.query.aliases || req.query.userId || '').trim();
@@ -2340,6 +2738,7 @@ app.post('/api/notifications/dismiss', (req: Request, res: Response) => {
     }
   });
 
+  const dismissedAtNow = Date.now();
   sigCandidates.forEach((item) => {
     const sig = buildServerDismissSig(item);
     if (!sig) return;
@@ -2356,12 +2755,25 @@ app.post('/api/notifications/dismiss', (req: Request, res: Response) => {
       }
       if (sig.type !== 'follow' && e.videoId !== sig.videoId) return false;
       if (sig.type === 'comment' && e.comment !== sig.comment) return false;
+      if (
+        Array.isArray(e.recipients) &&
+        e.recipients.length > 0 &&
+        Array.isArray(sig.recipients) &&
+        sig.recipients.length > 0 &&
+        !sig.recipients.some((r) => e.recipients!.includes(r))
+      ) {
+        return false;
+      }
       return sig.actors.length > 0 && Array.isArray(e.actors) && sig.actors.some((a) => e.actors.includes(a));
     });
     if (dup) {
       dup.actors = Array.from(new Set([...(dup.actors || []), ...sig.actors]));
+      if (Array.isArray(sig.recipients) && sig.recipients.length > 0) {
+        dup.recipients = Array.from(new Set([...(dup.recipients || []), ...sig.recipients]));
+      }
+      dup.dismissedAt = dismissedAtNow;
     } else {
-      dismissedNotificationsStore.signatures.push(sig);
+      dismissedNotificationsStore.signatures.push({ ...sig, dismissedAt: dismissedAtNow });
     }
   });
   dismissedNotificationsStore.ids = Array.from(idSetAfter);
@@ -2408,7 +2820,7 @@ app.get('/api/follows', (req: Request, res: Response) => {
 
   followsStore.forEach((rawRec) => {
     const rec = enrichFollowRecordFromDirectory(rawRec);
-    if (isSelfFollowRecord(rec)) return;
+    if (isSelfFollowRecord(rec) || isGenericAnonymousFollowRecord(rec)) return;
     const fAliases = Array.from(
       new Set(
         [
@@ -2434,6 +2846,7 @@ app.get('/api/follows', (req: Request, res: Response) => {
           .filter(Boolean),
       ),
     );
+    if (isTombstonedFollowPair(fAliases, tAliases)) return;
 
     const matchesFollower = fAliases.some((k) => querySet.has(k));
     const matchesFollowee = tAliases.some((k) => querySet.has(k));
@@ -2452,10 +2865,17 @@ app.get('/api/follows', (req: Request, res: Response) => {
     }
   });
 
+  const matchingUnfollows = followTombstones.filter(
+    (t) =>
+      t.followerAliases.some((a) => querySet.has(normFollowKey(a))) ||
+      t.followeeAliases.some((a) => querySet.has(normFollowKey(a))),
+  );
+
   return res.json({
     success: true,
     followers: followersList,
     following: followingList,
+    unfollows: matchingUnfollows,
   });
 });
 
@@ -2499,6 +2919,24 @@ app.post('/api/follows/sync', (req: Request, res: Response) => {
     return res.json({ success: true, skippedSelfFollow: true });
   }
 
+  const wasAlreadyFollowing = followsStore.some((rec) => {
+    if (isSelfFollowRecord(rec) || isGenericAnonymousFollowRecord(rec)) return false;
+    const recF = [
+      ...(rec.followerAliases ?? []),
+      rec.followerUserId,
+      rec.followerId,
+      rec.followerEmail,
+      rec.followerUid,
+    ].map(normFollowKey);
+    const recT = [
+      ...(rec.followeeAliases ?? []),
+      rec.followeeId,
+      rec.followeeBackendId,
+      rec.followeeEmail,
+    ].map(normFollowKey);
+    return recF.some((k) => fSet.has(k)) && recT.some((k) => tSet.has(k));
+  });
+
   followsStore = followsStore.filter((rec) => {
     if (isSelfFollowRecord(rec)) return false;
     const recF = [
@@ -2518,7 +2956,24 @@ app.post('/api/follows/sync', (req: Request, res: Response) => {
     return !samePair;
   });
 
+  const prevTombstoneLen = followTombstones.length;
+  const wasTombstoned = followTombstones.some(
+    (t) =>
+      t.followerAliases.some((a) => fSet.has(normFollowKey(a))) &&
+      t.followeeAliases.some((a) => tSet.has(normFollowKey(a))),
+  );
+  followTombstones = followTombstones.filter(
+    (t) =>
+      !(
+        t.followerAliases.some((a) => fSet.has(normFollowKey(a))) &&
+        t.followeeAliases.some((a) => tSet.has(normFollowKey(a)))
+      ),
+  );
+
   if (isFollowing) {
+    if (followTombstones.length !== prevTombstoneLen) {
+      saveFollowTombstones(followTombstones);
+    }
     const nowIso = new Date().toISOString();
     const canonicalFollower = normFollowKey(record?.followerUserId || record?.followerId || fKeys[0]);
     const canonicalFollowee = normFollowKey(record?.followeeId || tKeys[0]);
@@ -2542,7 +2997,46 @@ app.post('/api/follows/sync', (req: Request, res: Response) => {
       createdAt: String(record?.createdAt || nowIso),
       updatedAt: nowIso,
     });
-    followsStore.push(newRecord);
+    if (!isGenericAnonymousFollowRecord(newRecord)) {
+      followsStore.push(newRecord);
+      const isFreshFollowEvent = !wasAlreadyFollowing || wasTombstoned;
+      if (isFreshFollowEvent) {
+        const beforeSigLen = dismissedNotificationsStore.signatures.length;
+        dismissedNotificationsStore.signatures = dismissedNotificationsStore.signatures.filter((s) => {
+          if (!s || s.type !== 'follow') return true;
+          const actorMatch = Array.isArray(s.actors) && s.actors.some((a) => fSet.has(normNotifKey(a)));
+          if (!actorMatch) return true;
+          if (Array.isArray(s.recipients) && s.recipients.length > 0) {
+            return !s.recipients.some((r) => tSet.has(normNotifKey(r)));
+          }
+          return false;
+        });
+        if (dismissedNotificationsStore.signatures.length !== beforeSigLen) {
+          saveDismissedNotificationsStore(dismissedNotificationsStore);
+        }
+      }
+      createServerFollowNotificationFromRecord(newRecord, {
+        force: isFreshFollowEvent,
+        pushLive: true,
+      });
+    }
+  } else {
+    followTombstones.push({
+      followerAliases: fKeys,
+      followeeAliases: tKeys,
+      unfollowedAt: Date.now(),
+    });
+    saveFollowTombstones(followTombstones);
+    const beforeNotifsLen = notificationsStore.length;
+    notificationsStore = notificationsStore.filter((n) => {
+      if (normalizeServerNotifType(n.type || (n as any).notificationType) !== 'follow') return true;
+      const nSenders = collectNotificationSenderKeys(n);
+      const nRecipients = collectNotificationRecipientKeys(n);
+      return !(nSenders.some((s) => fSet.has(s)) && nRecipients.some((r) => tSet.has(r)));
+    });
+    if (notificationsStore.length !== beforeNotifsLen) {
+      saveNotificationsStore(notificationsStore);
+    }
   }
 
   saveFollowsStore(followsStore);
@@ -2564,21 +3058,33 @@ app.post('/api/follows/migrate', (req: Request, res: Response) => {
     if (!raw || typeof raw !== 'object') return;
     const fKeys = Array.from(
       new Set(
-        [raw.followerUserId, raw.followerId, raw.followerEmail, raw.followerUid]
+        [
+          ...(Array.isArray(raw.followerAliases) ? raw.followerAliases : []),
+          raw.followerUserId,
+          raw.followerId,
+          raw.followerEmail,
+          raw.followerUid,
+        ]
           .map(normFollowKey)
-          .filter(Boolean),
+          .filter((k) => Boolean(k) && !isGenericFollowAlias(k)),
       ),
     );
     const tKeys = Array.from(
       new Set(
-        [raw.followeeId, raw.followeeBackendId, raw.followeeEmail]
+        [
+          ...(Array.isArray(raw.followeeAliases) ? raw.followeeAliases : []),
+          raw.followeeId,
+          raw.followeeBackendId,
+          raw.followeeEmail,
+        ]
           .map(normFollowKey)
-          .filter(Boolean),
+          .filter((k) => Boolean(k) && !isGenericFollowAlias(k)),
       ),
     );
     if (fKeys.length === 0 || tKeys.length === 0) return;
     const fSet = new Set(fKeys);
     if (tKeys.some((k) => fSet.has(k))) return; // Never migrate self-follow
+    if (isTombstonedFollowPair(fKeys, tKeys)) return; // Never resurrect unfollowed pair
     const tSet = new Set(tKeys);
     const exists = followsStore.some((rec) => {
       const recF = [...(rec.followerAliases ?? []), rec.followerUserId, rec.followerId].map(normFollowKey);
@@ -2882,6 +3388,292 @@ const isServerVideoDeleted = (item: any): boolean => {
 
 app.get('/api/videos/deleted', (_req: Request, res: Response) => {
   return res.json({ success: true, deletedIds: deletedVideosStore });
+});
+
+// ── Comments Endpoints ────────────────────────────────────────────────────
+app.get(['/api/comments/:videoId', '/api/v1/social/comments/:videoId'], async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  const rawVideoId = String(req.params.videoId || '').trim();
+  const cleanVideoId = rawVideoId.replace(/^db-/, '');
+  if (!cleanVideoId) {
+    return res.json({ success: true, count: 0, commentsCount: 0, comments: [], data: [] });
+  }
+
+  const localList = commentsStore[cleanVideoId] || commentsStore[rawVideoId] || [];
+
+  let upstreamList: any[] = [];
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2000);
+    const upstreamRes = await fetch(
+      `https://masti-basen.lovable.app/api/v1/social/comments/${encodeURIComponent(cleanVideoId)}`,
+      {
+        signal: controller.signal,
+        headers: {
+          'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
+        },
+      }
+    );
+    clearTimeout(timeout);
+    if (upstreamRes.ok) {
+      const data = await upstreamRes.json();
+      if (Array.isArray(data?.comments)) {
+        upstreamList = data.comments;
+      } else if (Array.isArray(data?.data)) {
+        upstreamList = data.data;
+      }
+    }
+  } catch {}
+
+  const seenIds = new Set<string>();
+  const merged: ServerCommentRecord[] = [];
+
+  for (const c of localList) {
+    const idKey = String(c.id || '').trim();
+    if (idKey) seenIds.add(idKey);
+    merged.push(enrichCommentWithLatestAuthorInfo(c));
+  }
+
+  for (const u of upstreamList) {
+    const uId = String(u.id || '').trim();
+    const uText = String(u.comment || u.text || u.message || '').trim().toLowerCase();
+    const uUser = String(u.userId || u.username || u.userName || '').trim().toLowerCase();
+    const isDup =
+      (uId && seenIds.has(uId)) ||
+      merged.some(
+        (m) =>
+          String(m.comment || m.text || '').trim().toLowerCase() === uText &&
+          String(m.userId || m.userName || '').trim().toLowerCase() === uUser,
+      );
+    if (!isDup) {
+      if (uId) seenIds.add(uId);
+      const converted: ServerCommentRecord = {
+        id: uId || `c_up_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        videoId: cleanVideoId,
+        userId: String(u.userId || u.userName || 'User'),
+        userName: String(u.userName || u.username || u.name || 'User'),
+        username: String(u.userName || u.username || u.name || 'User'),
+        name: String(u.userName || u.username || u.name || 'User'),
+        displayName: String(u.userName || u.username || u.name || 'User'),
+        userAvatar: String(u.userAvatar || u.profilePic || u.avatar || ''),
+        profilePic: String(u.userAvatar || u.profilePic || u.avatar || ''),
+        avatar: String(u.userAvatar || u.profilePic || u.avatar || ''),
+        comment: String(u.comment || u.text || u.message || '').trim(),
+        text: String(u.comment || u.text || u.message || '').trim(),
+        likes: Number(u.likes || 0),
+        time: String(u.time || u.createdAt || 'recent'),
+        createdAt: String(u.createdAt || new Date().toISOString()),
+        timestamp: Date.parse(u.createdAt) || Date.now(),
+        isVerified: Boolean(u.isVerified),
+      };
+      merged.push(enrichCommentWithLatestAuthorInfo(converted));
+    }
+  }
+
+  if (merged.length !== localList.length) {
+    commentsStore[cleanVideoId] = merged;
+    saveCommentsStore(commentsStore);
+  }
+
+  const social = videoSocialStore[cleanVideoId] || {
+    likes: 0,
+    comments: 0,
+    likedUsers: [],
+    updatedAt: Date.now(),
+  };
+  if (social.comments !== merged.length) {
+    social.comments = Math.max(social.comments, merged.length);
+    social.updatedAt = Date.now();
+    videoSocialStore[cleanVideoId] = social;
+    saveVideoSocialStore(videoSocialStore);
+  }
+
+  return res.json({
+    success: true,
+    count: merged.length,
+    commentsCount: merged.length,
+    comments: merged,
+    data: merged,
+  });
+});
+
+app.post(['/api/comments', '/api/v1/social/comment'], async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const rawVideoId = String(body.videoId || body.mediaId || body.id || '').trim();
+    const cleanVideoId = rawVideoId.replace(/^db-/, '');
+    const userId = String(body.userId || body.email || body.accountId || '').trim();
+    const userName = String(
+      body.userName ||
+        body.name ||
+        body.username ||
+        (userId.includes('@') ? userId.split('@')[0] : userId) ||
+        'User',
+    ).trim();
+    const userAvatar = String(
+      body.userAvatar || body.profilePic || body.avatar || body.avatarUrl || '',
+    ).trim();
+    const commentText = String(body.comment || body.text || body.message || '').trim();
+
+    if (!cleanVideoId || !commentText) {
+      return res.status(400).json({ success: false, error: 'videoId and comment are required.' });
+    }
+
+    if (userId && (userAvatar || userName)) {
+      upsertDirectoryUser({
+        primaryId: userId,
+        userId: userName || userId,
+        name: userName || userId,
+        avatar: userAvatar,
+        aliases: [userId, ...(userId.includes('@') ? [userId.split('@')[0]] : [])],
+      });
+    }
+
+    const commentId = String(
+      body.id || `c_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+    );
+    const newRecord: ServerCommentRecord = {
+      id: commentId,
+      videoId: cleanVideoId,
+      userId: userId || 'anonymous',
+      userName,
+      username: userName,
+      name: userName,
+      displayName: userName,
+      userAvatar,
+      profilePic: userAvatar,
+      avatar: userAvatar,
+      comment: commentText,
+      text: commentText,
+      likes: 0,
+      time: 'Just now',
+      createdAt: new Date().toISOString(),
+      timestamp: Date.now(),
+      isVerified: Boolean(body.isVerified),
+    };
+
+    const existingList = commentsStore[cleanVideoId] || [];
+    const exists = existingList.some(
+      (c) =>
+        c.id === commentId ||
+        (c.userId === userId &&
+          c.comment.trim() === commentText &&
+          Math.abs(c.timestamp - newRecord.timestamp) < 5000),
+    );
+    if (!exists) {
+      commentsStore[cleanVideoId] = [newRecord, ...existingList];
+      saveCommentsStore(commentsStore);
+    }
+
+    const social = videoSocialStore[cleanVideoId] || {
+      likes: 0,
+      comments: 0,
+      likedUsers: [],
+      updatedAt: Date.now(),
+    };
+    social.comments = Math.max(social.comments + 1, (commentsStore[cleanVideoId] || []).length);
+    social.updatedAt = Date.now();
+    videoSocialStore[cleanVideoId] = social;
+    saveVideoSocialStore(videoSocialStore);
+
+    void fetch('https://masti-basen.lovable.app/api/v1/social/comment', {
+      method: 'POST',
+      headers: {
+        'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mediaId: cleanVideoId,
+        userId: userId || 'guest',
+        userName,
+        ...(userAvatar ? { userAvatar } : {}),
+        comment: commentText,
+      }),
+    }).catch((err) => console.warn('[Server] Upstream comment sync warning:', err));
+
+    const enriched = enrichCommentWithLatestAuthorInfo(newRecord);
+    return res.json({ success: true, comment: enriched });
+  } catch (err: any) {
+    console.error('[Server] Comment creation error:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── Likes & Social Stats Endpoints ────────────────────────────────────────
+app.post(['/api/social/like', '/api/v1/social/like'], async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const rawVideoId = String(body.videoId || body.mediaId || body.id || '').trim();
+    const cleanVideoId = rawVideoId.replace(/^db-/, '');
+    const userId = String(body.userId || body.email || '').trim().toLowerCase();
+    const likeVal = typeof body.like === 'boolean' ? body.like : true;
+
+    if (!cleanVideoId) {
+      return res.status(400).json({ success: false, error: 'videoId is required' });
+    }
+
+    const social = videoSocialStore[cleanVideoId] || {
+      likes: 0,
+      comments: 0,
+      likedUsers: [],
+      updatedAt: Date.now(),
+    };
+    const likedSet = new Set(social.likedUsers || []);
+
+    if (likeVal) {
+      if (userId) likedSet.add(userId);
+      social.likes = Math.max(social.likes + 1, likedSet.size);
+    } else {
+      if (userId) likedSet.delete(userId);
+      social.likes = Math.max(0, social.likes - 1);
+    }
+
+    social.likedUsers = Array.from(likedSet);
+    social.updatedAt = Date.now();
+    videoSocialStore[cleanVideoId] = social;
+    saveVideoSocialStore(videoSocialStore);
+
+    void fetch('https://masti-basen.lovable.app/api/v1/social/like', {
+      method: 'POST',
+      headers: {
+        'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        mediaId: cleanVideoId,
+        userId: userId || 'guest',
+        like: likeVal,
+      }),
+    }).catch((err) => console.warn('[Server] Upstream like sync warning:', err));
+
+    return res.json({
+      success: true,
+      isLiked: likeVal,
+      likesCount: social.likes,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/social/stats/:videoId', (req: Request, res: Response) => {
+  const cleanVideoId = String(req.params.videoId || '').trim().replace(/^db-/, '');
+  const social = videoSocialStore[cleanVideoId] || { likes: 0, comments: 0 };
+  const cList = commentsStore[cleanVideoId] || [];
+  res.json({
+    success: true,
+    likes: social.likes || 0,
+    comments: Math.max(social.comments || 0, cList.length),
+  });
+});
+
+app.get('/api/social/stats', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    stats: videoSocialStore,
+  });
 });
 
 const handleServerDeleteVideo = async (
@@ -3997,9 +4789,29 @@ app.get('/api/videos/feed', async (req: Request, res: Response) => {
               });
             }
           });
-          const mergedQualitiesList = Array.from(byQuality.values());
+          const localSocial =
+            videoSocialStore[cleanId] || videoSocialStore[idStr] || { likes: 0, comments: 0 };
+          const localCommentsList = commentsStore[cleanId] || commentsStore[idStr] || [];
+          const totalCommentsCount = Math.max(
+            Number(item?.comments ?? item?.commentsCount ?? 0),
+            localSocial.comments || 0,
+            localCommentsList.length,
+          );
+          const totalLikesCount = Math.max(
+            Number(item?.likes ?? item?.likesCount ?? 0),
+            localSocial.likes || 0,
+          );
           return {
             ...item,
+            likes: totalLikesCount,
+            likesCount: totalLikesCount,
+            comments: totalCommentsCount,
+            commentsCount: totalCommentsCount,
+            social: {
+              ...(item?.social || {}),
+              likes: totalLikesCount,
+              comments: totalCommentsCount,
+            },
             ...(saved?.song
               ? {
                   song: saved.song,

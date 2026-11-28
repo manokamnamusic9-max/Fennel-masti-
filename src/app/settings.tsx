@@ -64,6 +64,7 @@ import {
   MASTER_CREATOR_ADMIN_LEGACY_ALIASES,
   MASTER_CREATOR_ADMIN_MASTIBASE_ID,
   MASTER_CREATOR_ADMIN_USERNAME,
+  uploadSupportBugReportPhotoToMastiBash,
 } from '../lib/mastiBase';
 import {
   getSupportConversation,
@@ -73,7 +74,6 @@ import {
   type SupportChatMessage,
   type SupportIdentity,
 } from '../lib/mastiSupport';
-import { uploadSupportBugReportPhotoToMastiBash } from '../lib/mastiBash';
 import {
   collection,
   db,

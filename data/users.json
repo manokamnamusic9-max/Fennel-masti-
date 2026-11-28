@@ -1,9 +1,9 @@
 {
   "jxnpyqytuxbovvm4zorjppwhx0u2": {
     "primaryId": "jxnpyqytuxbovvm4zorjppwhx0u2",
-    "userId": "@surajreal31",
+    "userId": "surajreal31",
     "name": "surajreal31",
-    "avatar": "https://masti-basen.lovable.app/uploads/mb_avatar_1795709298376_b0d5f25d.jpg",
+    "avatar": "https://masti-basen.lovable.app/uploads/mb_avatar_1795862711630_a16c8c3d.jpg",
     "email": "surajreal31@gmail.com",
     "authUid": "7PTDQs9PpWdVZIJSIkOHWEtOQDH3",
     "mastiBaseUserId": "usr_a34ba15e",
@@ -15,7 +15,7 @@
       "surajreal31@gmail.com"
     ],
     "isVerified": true,
-    "lastSeenAt": "2026-11-26T16:32:12.031Z"
+    "lastSeenAt": "2026-11-28T12:16:21.208Z"
   },
   "usr_rajkali_owner": {
     "primaryId": "usr_rajkali_owner",
@@ -32,9 +32,28 @@
       "rajkalikumar8789@gmail.com",
       "rajkalikumar8789",
       "mastivideoofficial",
-      "masti video official"
+      "masti video official",
+      "xpr43efeacofiq8ruomlqz2iyxt2"
     ],
     "isVerified": true,
-    "lastSeenAt": "2026-11-26T16:24:32.228Z"
+    "isMonetizationEnabled": true,
+    "lastSeenAt": "2026-11-28T12:06:46.368Z"
+  },
+  "usr_87873354": {
+    "primaryId": "usr_87873354",
+    "userId": "@surajpurvaiya",
+    "name": "surajpurvaiya",
+    "avatar": "https://masti-basen.lovable.app/uploads/mb_avatar_1795864056647_f6dddc28.jpg",
+    "email": "surajpurvaiya@gmail.com",
+    "authUid": "iPjJNd4iYSe11W9ywZXBGLWKJIU2",
+    "mastiBaseUserId": "usr_87873354",
+    "aliases": [
+      "usr_87873354",
+      "ipjjnd4iyse11w9ywzxbglwkjiu2",
+      "surajpurvaiya@gmail.com",
+      "surajpurvaiya"
+    ],
+    "isVerified": false,
+    "lastSeenAt": "2026-11-28T12:16:12.335Z"
   }
 }

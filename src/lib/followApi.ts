@@ -102,6 +102,12 @@ export async function sanitizeLocalFollowsCollection(db: any, ownerIdentities: s
   }
 }
 
+export interface FollowTombstonePair {
+  followerAliases: string[];
+  followeeAliases: string[];
+  unfollowedAt?: number;
+}
+
 export async function fetchServerFollows(identities: string[]) {
   const clean = Array.from(new Set(identities.map(normKey).filter(Boolean)));
   if (clean.length === 0) return null;
@@ -115,6 +121,7 @@ export async function fetchServerFollows(identities: string[]) {
       return {
         followers: Array.isArray(data.followers) ? data.followers : [],
         following: Array.isArray(data.following) ? data.following : [],
+        unfollows: Array.isArray(data.unfollows) ? (data.unfollows as FollowTombstonePair[]) : [],
       };
     }
   } catch (err) {
@@ -154,7 +161,29 @@ const isGenericKey = (k: string) =>
   k === 'anonymous' ||
   k === 'guest' ||
   k === 'user' ||
-  k === 'creator';
+  k === 'creator' ||
+  k === 'someone' ||
+  k === 'unknown' ||
+  k === 'masti user' ||
+  k === 'masti creator' ||
+  k === 'new user' ||
+  k === 'newuser' ||
+  /^fol_[a-z0-9]+$/i.test(k);
+
+const matchesTombstonePair = (
+  fKeys: string[],
+  tKeys: string[],
+  unfollowedPairs?: FollowTombstonePair[],
+): boolean => {
+  if (!Array.isArray(unfollowedPairs) || unfollowedPairs.length === 0) return false;
+  return unfollowedPairs.some(
+    (pair) =>
+      Array.isArray(pair?.followerAliases) &&
+      Array.isArray(pair?.followeeAliases) &&
+      pair.followerAliases.some((a) => fKeys.includes(normKey(a))) &&
+      pair.followeeAliases.some((a) => tKeys.includes(normKey(a))),
+  );
+};
 
 const extractFollowerKeys = (rec: any): string[] => {
   const keys = Array.from(
@@ -211,14 +240,14 @@ export async function reconcileMastiBaseFollowsInLocalStore(
   ownerIdentities: string[],
   mastiProfile: { followers?: any[]; following?: any[]; hasFollowLists?: boolean } | null | undefined,
   excludedFolloweeKeys?: Set<string>,
+  unfollowedPairs?: FollowTombstonePair[],
 ) {
   const ownerSet = new Set((ownerIdentities ?? []).map(normKey).filter((k) => Boolean(k) && !isGenericKey(k)));
   if (ownerSet.size === 0 || !mastiProfile) return;
 
   const remoteFollowers = Array.isArray(mastiProfile.followers) ? mastiProfile.followers : [];
   const remoteFollowing = Array.isArray(mastiProfile.following) ? mastiProfile.following : [];
-  const hasFollowLists = Boolean(mastiProfile.hasFollowLists);
-  if (!hasFollowLists && remoteFollowers.length === 0 && remoteFollowing.length === 0) return;
+  if (remoteFollowers.length === 0 && remoteFollowing.length === 0) return;
 
   const desiredByDocId = new Map<string, { data: any; fKeys: string[]; tKeys: string[] }>();
   for (const rec of [...remoteFollowers, ...remoteFollowing]) {
@@ -233,10 +262,13 @@ export async function reconcileMastiBaseFollowsInLocalStore(
     if (isFollowerOwner && excludedFolloweeKeys && tKeys.some((tk) => excludedFolloweeKeys.has(tk))) {
       continue;
     }
+    if (matchesTombstonePair(fKeys, tKeys, unfollowedPairs)) {
+      continue;
+    }
 
     const fKey = normKey(rec.followerUserId || rec.followerId || fKeys[0]);
     const tKey = normKey(rec.followeeId || rec.followeeBackendId || tKeys[0]);
-    if (!fKey || !tKey) continue;
+    if (!fKey || !tKey || isGenericKey(fKey) || isGenericKey(tKey)) continue;
     const docId = `${fKey}__${tKey}`;
 
     const duplicateExisting = Array.from(desiredByDocId.entries()).find(([, entry]) => {
@@ -254,6 +286,7 @@ export async function reconcileMastiBaseFollowsInLocalStore(
   }
 
   const existingById = new Map<string, any>();
+  const existingPairs: Array<{ id: string; fKeys: string[]; tKeys: string[] }> = [];
   try {
     const snap = await getDocs(collection(db, 'follows'));
     const deleteIds: string[] = [];
@@ -268,6 +301,10 @@ export async function reconcileMastiBaseFollowsInLocalStore(
       if (id) existingById.set(id, data);
       const fKeys = extractFollowerKeys(data);
       const tKeys = extractFolloweeKeys(data);
+      if (fKeys.length === 0 || tKeys.length === 0) {
+        if (id) deleteIds.push(id);
+        return;
+      }
       const isFollowerOwner = fKeys.some((k) => ownerSet.has(k));
       const isFolloweeOwner = tKeys.some((k) => ownerSet.has(k));
       if (!isFollowerOwner && !isFolloweeOwner) return;
@@ -276,20 +313,17 @@ export async function reconcileMastiBaseFollowsInLocalStore(
         if (id) deleteIds.push(id);
         return;
       }
-
-      if (hasFollowLists) {
-        if (isRecordInRecentLocalGrace(fKeys, tKeys, id)) {
-          return;
-        }
-        const matchingDesired = Array.from(desiredByDocId.entries()).find(
-          ([, entry]) =>
-            entry.fKeys.some((k) => fKeys.includes(k)) &&
-            entry.tKeys.some((k) => tKeys.includes(k)),
-        );
-        if (!matchingDesired || (id && matchingDesired[0] !== id)) {
-          if (id) deleteIds.push(id);
-        }
+      if (
+        (isFollowerOwner && excludedFolloweeKeys && tKeys.some((tk) => excludedFolloweeKeys.has(tk))) ||
+        matchesTombstonePair(fKeys, tKeys, unfollowedPairs)
+      ) {
+        if (id) deleteIds.push(id);
+        return;
       }
+
+      // Never delete valid local/server follow records just because MastiBase's
+      // synced-profile returned a partial or empty following/followers list.
+      if (id) existingPairs.push({ id, fKeys, tKeys });
     });
 
     if (deleteIds.length > 0) {
@@ -299,7 +333,13 @@ export async function reconcileMastiBaseFollowsInLocalStore(
 
   const toMigrate: any[] = [];
   for (const [docId, entry] of desiredByDocId.entries()) {
-    const prev = existingById.get(docId);
+    const existingMatch = existingPairs.find(
+      (p) =>
+        p.fKeys.some((k) => entry.fKeys.includes(k)) &&
+        p.tKeys.some((k) => entry.tKeys.includes(k)),
+    );
+    const targetDocId = existingMatch?.id || docId;
+    const prev = existingById.get(targetDocId) || existingById.get(docId);
     const mergedRecord = {
       ...(prev && typeof prev === 'object' ? prev : {}),
       ...entry.data,
@@ -309,8 +349,8 @@ export async function reconcileMastiBaseFollowsInLocalStore(
       followeeName: entry.data.followeeName || prev?.followeeName || entry.data.followeeId,
       followerAliases: Array.from(new Set([...(prev?.followerAliases || []), ...(entry.data.followerAliases || [])])),
       followeeAliases: Array.from(new Set([...(prev?.followeeAliases || []), ...(entry.data.followeeAliases || [])])),
-      id: docId,
-      source: 'mastibase',
+      id: targetDocId,
+      source: prev?.source || 'mastibase',
     };
     toMigrate.push(mergedRecord);
     if (
@@ -324,7 +364,7 @@ export async function reconcileMastiBaseFollowsInLocalStore(
     ) {
       continue;
     }
-    await setDoc(doc(db, 'follows', docId), mergedRecord, { merge: true }).catch(() => {});
+    await setDoc(doc(db, 'follows', targetDocId), mergedRecord, { merge: true }).catch(() => {});
   }
 
   if (toMigrate.length > 0) {
@@ -335,11 +375,13 @@ export async function reconcileMastiBaseFollowsInLocalStore(
 export async function reconcileServerFollowsInLocalStore(
   db: any,
   ownerIdentities: string[],
-  serverData: { followers: any[]; following: any[] },
+  serverData: { followers: any[]; following: any[]; unfollows?: FollowTombstonePair[] },
   excludedFolloweeKeys?: Set<string>,
 ) {
   const ownerSet = new Set((ownerIdentities ?? []).map(normKey).filter((k) => Boolean(k) && !isGenericKey(k)));
   if (ownerSet.size === 0 || !serverData) return;
+
+  const serverUnfollows = Array.isArray(serverData.unfollows) ? serverData.unfollows : [];
 
   const rawServerRecords = [
     ...(Array.isArray(serverData.followers) ? serverData.followers : []),
@@ -403,8 +445,15 @@ export async function reconcileServerFollowsInLocalStore(
         return;
       }
 
-      if (isFollowerOwner && excludedFolloweeKeys && tKeys.some((tk) => excludedFolloweeKeys.has(tk))) {
+      if (
+        (isFollowerOwner && excludedFolloweeKeys && tKeys.some((tk) => excludedFolloweeKeys.has(tk))) ||
+        matchesTombstonePair(fKeys, tKeys, serverUnfollows)
+      ) {
         if (id) deleteIds.push(id);
+        return;
+      }
+
+      if (isRecordInRecentLocalGrace(fKeys, tKeys, id)) {
         return;
       }
 
