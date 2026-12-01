@@ -124,6 +124,8 @@ interface DirectoryUserRecord {
   authUid?: string;
   mastiBaseUserId?: string;
   aliases: string[];
+  bio?: string;
+  socialLinks?: Record<string, string>;
   isVerified?: boolean;
   verificationAwardedAt?: string;
   isMonetizationEnabled?: boolean;
@@ -582,6 +584,8 @@ const upsertDirectoryUser = (input: {
   authUid?: string;
   mastiBaseUserId?: string;
   aliases?: string[];
+  bio?: string;
+  socialLinks?: Record<string, string>;
   isVerified?: boolean;
   isMonetizationEnabled?: boolean;
 }): DirectoryUserRecord | null => {
@@ -632,6 +636,10 @@ const upsertDirectoryUser = (input: {
     aliases: isAdminRecord
       ? Array.from(new Set([...mergedAliases, ADMIN_MASTIBASE_ID, ADMIN_HANDLE, ADMIN_EMAIL]))
       : mergedAliases,
+    bio: input.bio !== undefined ? String(input.bio).trim() : prev?.bio,
+    socialLinks: input.socialLinks && typeof input.socialLinks === 'object'
+      ? { ...(prev?.socialLinks || {}), ...input.socialLinks }
+      : prev?.socialLinks,
     isVerified: isAdminRecord
       ? true
       : (input.isVerified !== undefined ? Boolean(input.isVerified) : prev?.isVerified),
@@ -705,7 +713,11 @@ interface ServerCommentRecord {
 interface VideoSocialRecord {
   likes: number;
   comments: number;
+  shares?: number;
+  saves?: number;
+  views?: number;
   likedUsers?: string[];
+  savedUsers?: string[];
   updatedAt: number;
 }
 
@@ -3570,7 +3582,11 @@ app.post(['/api/comments', '/api/v1/social/comment'], async (req: Request, res: 
     const social = videoSocialStore[cleanVideoId] || {
       likes: 0,
       comments: 0,
+      shares: 0,
+      saves: 0,
+      views: 0,
       likedUsers: [],
+      savedUsers: [],
       updatedAt: Date.now(),
     };
     social.comments = Math.max(social.comments + 1, (commentsStore[cleanVideoId] || []).length);
@@ -3578,20 +3594,23 @@ app.post(['/api/comments', '/api/v1/social/comment'], async (req: Request, res: 
     videoSocialStore[cleanVideoId] = social;
     saveVideoSocialStore(videoSocialStore);
 
-    void fetch('https://masti-basen.lovable.app/api/v1/social/comment', {
-      method: 'POST',
-      headers: {
-        'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        mediaId: cleanVideoId,
-        userId: userId || 'guest',
-        userName,
-        ...(userAvatar ? { userAvatar } : {}),
-        comment: commentText,
-      }),
-    }).catch((err) => console.warn('[Server] Upstream comment sync warning:', err));
+    const skipUpstream = body?.skipUpstream === true || req.headers['x-local-mirror'] === '1';
+    if (!skipUpstream) {
+      void fetch('https://masti-basen.lovable.app/api/v1/social/comment', {
+        method: 'POST',
+        headers: {
+          'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mediaId: cleanVideoId,
+          userId: userId || 'guest',
+          userName,
+          ...(userAvatar ? { userAvatar } : {}),
+          comment: commentText,
+        }),
+      }).catch((err) => console.warn('[Server] Upstream comment sync warning:', err));
+    }
 
     const enriched = enrichCommentWithLatestAuthorInfo(newRecord);
     return res.json({ success: true, comment: enriched });
@@ -3601,13 +3620,53 @@ app.post(['/api/comments', '/api/v1/social/comment'], async (req: Request, res: 
   }
 });
 
-// ── Likes & Social Stats Endpoints ────────────────────────────────────────
+// ── Likes, Views, Shares, Bookmarks & Social Stats Endpoints ──────────────
+const canonicalizeSocialActor = (rawInputs: Array<unknown>) => {
+  const rawStrings = rawInputs
+    .map((v) => String(v ?? '').trim())
+    .filter((s) => Boolean(s) && s.toLowerCase() !== 'guest' && s.toLowerCase() !== 'anonymous');
+  const expanded = expandRealAliases(rawStrings);
+  const dirUser = expanded.length > 0 ? findDirectoryUserByAliases(expanded) : undefined;
+  const canonicalKey = dirUser
+    ? normalizeId(dirUser.primaryId)
+    : (expanded[0] || (rawStrings[0] ? normalizeId(rawStrings[0]) : ''));
+  const aliases = Array.from(
+    new Set(
+      [
+        canonicalKey,
+        ...expanded,
+        ...(dirUser ? [dirUser.primaryId, dirUser.email, dirUser.authUid, dirUser.mastiBaseUserId, dirUser.userId, ...(dirUser.aliases || [])] : []),
+      ]
+        .map((v) => normalizeId(String(v ?? '')))
+        .filter((k) => Boolean(k) && k !== 'guest' && k !== 'anonymous'),
+    ),
+  );
+  return { canonicalKey, aliases };
+};
+
+const dedupeLikedUsersList = (rawUsers: unknown): string[] => {
+  if (!Array.isArray(rawUsers)) return [];
+  const deduped = new Set<string>();
+  for (const raw of rawUsers) {
+    const { canonicalKey } = canonicalizeSocialActor([raw]);
+    if (canonicalKey) deduped.add(canonicalKey);
+  }
+  return Array.from(deduped);
+};
+
 app.post(['/api/social/like', '/api/v1/social/like'], async (req: Request, res: Response) => {
   try {
     const body = req.body || {};
     const rawVideoId = String(body.videoId || body.mediaId || body.id || '').trim();
     const cleanVideoId = rawVideoId.replace(/^db-/, '');
-    const userId = String(body.userId || body.email || '').trim().toLowerCase();
+    const { canonicalKey, aliases } = canonicalizeSocialActor([
+      body.userId,
+      body.email,
+      body.uid,
+      body.authUid,
+      body.mastiBaseUserId,
+      body.userName,
+    ]);
     const likeVal = typeof body.like === 'boolean' ? body.like : true;
 
     if (!cleanVideoId) {
@@ -3617,17 +3676,47 @@ app.post(['/api/social/like', '/api/v1/social/like'], async (req: Request, res: 
     const social = videoSocialStore[cleanVideoId] || {
       likes: 0,
       comments: 0,
+      shares: 0,
+      saves: 0,
+      views: 0,
       likedUsers: [],
+      savedUsers: [],
       updatedAt: Date.now(),
     };
-    const likedSet = new Set(social.likedUsers || []);
+
+    const likedSet = new Set(dedupeLikedUsersList(social.likedUsers || []));
+    if (!canonicalKey) {
+      social.likedUsers = Array.from(likedSet);
+      social.likes = Math.max(0, Number(social.likes || 0), likedSet.size);
+      return res.json({
+        success: false,
+        error: 'Authenticated userId is required to like a video',
+        isLiked: false,
+        likesCount: social.likes,
+      });
+    }
+
+    const wasLiked = likedSet.has(canonicalKey) || aliases.some((a) => likedSet.has(a));
+    const currentLikes = Math.max(0, Number(social.likes || 0), likedSet.size);
 
     if (likeVal) {
-      if (userId) likedSet.add(userId);
-      social.likes = Math.max(social.likes + 1, likedSet.size);
+      aliases.forEach((a) => likedSet.delete(a));
+      likedSet.add(canonicalKey);
+      if (!wasLiked) {
+        social.likes = Math.max(currentLikes + 1, likedSet.size);
+      } else {
+        // Already liked by this user — never increment again
+        social.likes = Math.max(currentLikes, likedSet.size);
+      }
     } else {
-      if (userId) likedSet.delete(userId);
-      social.likes = Math.max(0, social.likes - 1);
+      aliases.forEach((a) => likedSet.delete(a));
+      likedSet.delete(canonicalKey);
+      if (wasLiked) {
+        social.likes = Math.max(likedSet.size, Math.max(0, currentLikes - 1));
+      } else {
+        // User had not liked this video — never decrement
+        social.likes = Math.max(currentLikes, likedSet.size);
+      }
     }
 
     social.likedUsers = Array.from(likedSet);
@@ -3635,23 +3724,206 @@ app.post(['/api/social/like', '/api/v1/social/like'], async (req: Request, res: 
     videoSocialStore[cleanVideoId] = social;
     saveVideoSocialStore(videoSocialStore);
 
-    void fetch('https://masti-basen.lovable.app/api/v1/social/like', {
-      method: 'POST',
-      headers: {
-        'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        mediaId: cleanVideoId,
-        userId: userId || 'guest',
-        like: likeVal,
-      }),
-    }).catch((err) => console.warn('[Server] Upstream like sync warning:', err));
+    const skipUpstream = body?.skipUpstream === true || req.headers['x-local-mirror'] === '1';
+    if (!skipUpstream && wasLiked !== likeVal) {
+      void fetch('https://masti-basen.lovable.app/api/v1/social/like', {
+        method: 'POST',
+        headers: {
+          'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mediaId: cleanVideoId,
+          userId: canonicalKey,
+          like: likeVal,
+        }),
+      }).catch((err) => console.warn('[Server] Upstream like sync warning:', err));
+    }
 
     return res.json({
       success: true,
       isLiked: likeVal,
       likesCount: social.likes,
+      duplicateIgnored: wasLiked === likeVal,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post(['/api/social/view', '/api/v1/social/view'], async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const rawVideoId = String(body.videoId || body.mediaId || body.id || '').trim();
+    const cleanVideoId = rawVideoId.replace(/^db-/, '');
+    const userId = String(body.userId || body.viewerId || body.email || '').trim().toLowerCase();
+
+    if (!cleanVideoId) {
+      return res.status(400).json({ success: false, error: 'mediaId is required' });
+    }
+
+    const social = videoSocialStore[cleanVideoId] || {
+      likes: 0,
+      comments: 0,
+      shares: 0,
+      saves: 0,
+      views: 0,
+      likedUsers: [],
+      savedUsers: [],
+      updatedAt: Date.now(),
+    };
+    const baseViews = Math.max(0, Number(social.views || 0));
+    const reportedCount = Number(body.viewsCount ?? body.count ?? 0);
+    social.views = Number.isFinite(reportedCount) && reportedCount > baseViews
+      ? reportedCount
+      : baseViews + 1;
+    social.updatedAt = Date.now();
+    videoSocialStore[cleanVideoId] = social;
+    saveVideoSocialStore(videoSocialStore);
+
+    const skipUpstream = body?.skipUpstream === true || req.headers['x-local-mirror'] === '1';
+    if (!skipUpstream) {
+      void fetch('https://masti-basen.lovable.app/api/v1/social/view', {
+        method: 'POST',
+        headers: {
+          'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mediaId: cleanVideoId,
+          ...(userId ? { userId } : {}),
+        }),
+      }).catch((err) => console.warn('[Server] Upstream view sync warning:', err));
+    }
+
+    return res.json({
+      success: true,
+      mediaId: cleanVideoId,
+      viewsCount: social.views,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post(['/api/social/share', '/api/v1/social/share'], async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const rawVideoId = String(body.videoId || body.mediaId || body.id || '').trim();
+    const cleanVideoId = rawVideoId.replace(/^db-/, '');
+    const userId = String(body.userId || body.email || '').trim().toLowerCase();
+    const platform = String(body.platform || 'direct').trim() || 'direct';
+
+    if (!cleanVideoId) {
+      return res.status(400).json({ success: false, error: 'mediaId is required' });
+    }
+
+    const social = videoSocialStore[cleanVideoId] || {
+      likes: 0,
+      comments: 0,
+      shares: 0,
+      saves: 0,
+      views: 0,
+      likedUsers: [],
+      savedUsers: [],
+      updatedAt: Date.now(),
+    };
+    const baseShares = Math.max(0, Number(social.shares || 0));
+    const reportedCount = Number(body.sharesCount ?? body.count ?? 0);
+    social.shares = Number.isFinite(reportedCount) && reportedCount > baseShares
+      ? reportedCount
+      : baseShares + 1;
+    social.updatedAt = Date.now();
+    videoSocialStore[cleanVideoId] = social;
+    saveVideoSocialStore(videoSocialStore);
+
+    const skipUpstream = body?.skipUpstream === true || req.headers['x-local-mirror'] === '1';
+    if (!skipUpstream) {
+      void fetch('https://masti-basen.lovable.app/api/v1/social/share', {
+        method: 'POST',
+        headers: {
+          'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mediaId: cleanVideoId,
+          ...(userId ? { userId } : {}),
+          platform,
+        }),
+      }).catch((err) => console.warn('[Server] Upstream share sync warning:', err));
+    }
+
+    return res.json({
+      success: true,
+      mediaId: cleanVideoId,
+      sharesCount: social.shares,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post(['/api/social/bookmark', '/api/v1/social/bookmark'], async (req: Request, res: Response) => {
+  try {
+    const body = req.body || {};
+    const rawVideoId = String(body.videoId || body.mediaId || body.id || '').trim();
+    const cleanVideoId = rawVideoId.replace(/^db-/, '');
+    const userId = String(body.userId || body.email || '').trim().toLowerCase();
+    const isBookmark = typeof body.isBookmark === 'boolean'
+      ? body.isBookmark
+      : (typeof body.bookmark === 'boolean' ? body.bookmark : true);
+
+    if (!cleanVideoId) {
+      return res.status(400).json({ success: false, error: 'mediaId is required' });
+    }
+
+    const social = videoSocialStore[cleanVideoId] || {
+      likes: 0,
+      comments: 0,
+      shares: 0,
+      saves: 0,
+      views: 0,
+      likedUsers: [],
+      savedUsers: [],
+      updatedAt: Date.now(),
+    };
+    const savedSet = new Set(social.savedUsers || []);
+    const baseSaves = Math.max(0, Number(social.saves || 0));
+
+    if (isBookmark) {
+      if (userId) savedSet.add(userId);
+      social.saves = Math.max(baseSaves + 1, savedSet.size);
+    } else {
+      if (userId) savedSet.delete(userId);
+      social.saves = Math.max(0, baseSaves - 1);
+    }
+
+    social.savedUsers = Array.from(savedSet);
+    social.updatedAt = Date.now();
+    videoSocialStore[cleanVideoId] = social;
+    saveVideoSocialStore(videoSocialStore);
+
+    const skipUpstream = body?.skipUpstream === true || req.headers['x-local-mirror'] === '1';
+    if (!skipUpstream) {
+      void fetch('https://masti-basen.lovable.app/api/v1/social/bookmark', {
+        method: 'POST',
+        headers: {
+          'x-api-key': 'mb_live_rajkali_8789_7b31a6fe89d24643',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mediaId: cleanVideoId,
+          userId: userId || 'guest',
+          isBookmark,
+        }),
+      }).catch((err) => console.warn('[Server] Upstream bookmark sync warning:', err));
+    }
+
+    return res.json({
+      success: true,
+      mediaId: cleanVideoId,
+      isBookmarked: isBookmark,
+      savesCount: social.saves,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
@@ -3660,12 +3932,21 @@ app.post(['/api/social/like', '/api/v1/social/like'], async (req: Request, res: 
 
 app.get('/api/social/stats/:videoId', (req: Request, res: Response) => {
   const cleanVideoId = String(req.params.videoId || '').trim().replace(/^db-/, '');
-  const social = videoSocialStore[cleanVideoId] || { likes: 0, comments: 0 };
+  const social = videoSocialStore[cleanVideoId] || {
+    likes: 0,
+    comments: 0,
+    shares: 0,
+    saves: 0,
+    views: 0,
+  };
   const cList = commentsStore[cleanVideoId] || [];
   res.json({
     success: true,
     likes: social.likes || 0,
     comments: Math.max(social.comments || 0, cList.length),
+    shares: social.shares || 0,
+    saves: social.saves || 0,
+    views: social.views || 0,
   });
 });
 
@@ -4789,28 +5070,68 @@ app.get('/api/videos/feed', async (req: Request, res: Response) => {
               });
             }
           });
+          const mergedQualitiesList = Array.from(byQuality.values());
           const localSocial =
-            videoSocialStore[cleanId] || videoSocialStore[idStr] || { likes: 0, comments: 0 };
+            videoSocialStore[cleanId] || videoSocialStore[idStr] || {
+              likes: 0,
+              comments: 0,
+              shares: 0,
+              saves: 0,
+              views: 0,
+              likedUsers: [],
+            };
+          const dedupedLikedUsers = dedupeLikedUsersList(localSocial.likedUsers || []);
+          const viewerActor = req.query.viewerId
+            ? canonicalizeSocialActor([req.query.viewerId])
+            : { canonicalKey: '', aliases: [] as string[] };
+          const viewerLiked = viewerActor.aliases.length > 0
+            ? dedupedLikedUsers.some((u) => viewerActor.aliases.includes(u))
+            : false;
           const localCommentsList = commentsStore[cleanId] || commentsStore[idStr] || [];
           const totalCommentsCount = Math.max(
-            Number(item?.comments ?? item?.commentsCount ?? 0),
+            Number(item?.social?.comments ?? item?.commentsCount ?? item?.comments ?? 0),
             localSocial.comments || 0,
             localCommentsList.length,
           );
           const totalLikesCount = Math.max(
-            Number(item?.likes ?? item?.likesCount ?? 0),
+            Number(item?.social?.likes ?? item?.likesCount ?? item?.likes ?? 0),
             localSocial.likes || 0,
+            dedupedLikedUsers.length,
+          );
+          const totalSharesCount = Math.max(
+            Number(item?.social?.shares ?? item?.sharesCount ?? item?.shares ?? 0),
+            localSocial.shares || 0,
+          );
+          const totalSavesCount = Math.max(
+            Number(item?.social?.saves ?? item?.savesCount ?? item?.saves ?? 0),
+            localSocial.saves || 0,
+          );
+          const totalViewsCount = Math.max(
+            Number(item?.social?.views ?? item?.viewsCount ?? item?.views ?? 0),
+            localSocial.views || 0,
           );
           return {
             ...item,
             likes: totalLikesCount,
             likesCount: totalLikesCount,
+            isLiked: viewerLiked,
+            viewerLiked,
             comments: totalCommentsCount,
             commentsCount: totalCommentsCount,
+            shares: totalSharesCount,
+            sharesCount: totalSharesCount,
+            saves: totalSavesCount,
+            savesCount: totalSavesCount,
+            views: totalViewsCount,
+            viewsCount: totalViewsCount,
             social: {
               ...(item?.social || {}),
               likes: totalLikesCount,
+              isLiked: viewerLiked,
               comments: totalCommentsCount,
+              shares: totalSharesCount,
+              saves: totalSavesCount,
+              views: totalViewsCount,
             },
             ...(saved?.song
               ? {

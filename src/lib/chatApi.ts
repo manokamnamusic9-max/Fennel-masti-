@@ -75,6 +75,8 @@ export interface DirectoryUser {
   isVerified?: boolean;
   isOnline?: boolean;
   lastSeenAt?: string;
+  bio?: string;
+  socialLinks?: Record<string, string>;
 }
 
 const normalizeHandle = (id: unknown): string =>
@@ -1389,6 +1391,8 @@ export const registerChatDirectoryUser = async (profile: {
   mastiBaseUserId?: string;
   aliases?: string[];
   isVerified?: boolean;
+  bio?: string;
+  socialLinks?: Record<string, string>;
 }) => {
   if (isCapacitorNativeRuntime()) return null;
   try {

@@ -47,6 +47,12 @@ const apiHeaders = (extra: Record<string, string> = {}) => ({
   ...extra,
 });
 
+const canUseRelativeApi = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  const w = window as any;
+  return !Boolean(w.Capacitor?.isNativePlatform?.() || w.AndroidBridge);
+};
+
 export const normalizeMastiAvatarUrl = (url: any): string => {
   if (!url) return '';
   const trimmed = String(url).trim();
@@ -350,6 +356,10 @@ export const normalizeMastiBaseActionResponse = (res: any) => {
           : undefined;
   const sharesCount =
     res.sharesCount ?? nested.sharesCount ?? social.shares ?? res.shares ?? nested.shares;
+  const commentsCount =
+    res.commentsCount ?? nested.commentsCount ?? social.comments ?? res.comments ?? nested.comments;
+  const viewsCount =
+    res.viewsCount ?? nested.viewsCount ?? social.views ?? res.views ?? nested.views;
   const followersCount =
     res.followersCount ?? nested.followersCount ?? res.followers ?? nested.followers;
   const isFollowing =
@@ -362,9 +372,11 @@ export const normalizeMastiBaseActionResponse = (res: any) => {
     ...res,
     ...(likesCount !== undefined ? { likesCount } : {}),
     ...(typeof isLiked === 'boolean' ? { isLiked } : {}),
+    ...(commentsCount !== undefined ? { commentsCount } : {}),
     ...(savesCount !== undefined ? { savesCount } : {}),
     ...(typeof isBookmarked === 'boolean' ? { isBookmarked } : {}),
     ...(sharesCount !== undefined ? { sharesCount } : {}),
+    ...(viewsCount !== undefined ? { viewsCount } : {}),
     ...(followersCount !== undefined ? { followersCount } : {}),
     ...(typeof isFollowing === 'boolean' ? { isFollowing } : {}),
   };
@@ -1109,11 +1121,29 @@ export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) 
             title: item.title || item.caption || 'Masti Video',
             desc: item.caption || item.description || item.title || '',
             likes: Number(social.likes ?? item.likesCount ?? item.likes ?? 0),
+            likesCount: Number(social.likes ?? item.likesCount ?? item.likes ?? 0),
             comments: Number(social.comments ?? item.commentsCount ?? item.comments ?? 0),
+            commentsCount: Number(social.comments ?? item.commentsCount ?? item.comments ?? 0),
             shares: Number(social.shares ?? item.sharesCount ?? item.shares ?? 0),
+            sharesCount: Number(social.shares ?? item.sharesCount ?? item.shares ?? 0),
             saves: Number(social.saves ?? item.savesCount ?? item.saves ?? 0),
+            savesCount: Number(social.saves ?? item.savesCount ?? item.saves ?? 0),
             views: Number(social.views ?? item.viewsCount ?? item.views ?? 0),
-            isLiked: Boolean(social.isLiked || item.isLiked),
+            viewsCount: Number(social.views ?? item.viewsCount ?? item.views ?? 0),
+            isLiked: (() => {
+              const cleanViewer = String(viewerId || '').trim();
+              if (!cleanViewer || cleanViewer.toLowerCase() === 'guest') return false;
+              if (typeof item.viewerLiked === 'boolean') return item.viewerLiked;
+              const viewerSocial = getUserSocialCache(cleanViewer);
+              const rawId = String(item.id || '').trim();
+              const cleanId = rawId.replace(/^db-/, '');
+              const cached =
+                viewerSocial?.liked?.[rawId] ??
+                viewerSocial?.liked?.[cleanId] ??
+                viewerSocial?.liked?.[`db-${cleanId}`];
+              return typeof cached === 'boolean' ? cached : false;
+            })(),
+            ...(typeof item.viewerLiked === 'boolean' ? { viewerLiked: item.viewerLiked } : {}),
             isSaved: Boolean(social.isSaved || item.isSaved),
             isBookmarked: Boolean(social.isBookmarked || item.isBookmarked),
             isFollowing: Boolean(social.isFollowing || item.isFollowing),
@@ -1130,6 +1160,10 @@ export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) 
             name: resolvedDisplayName,
             profileImage: resolvedAdminAvatar,
             bio: resolvedBio,
+            instagram: String(resolvedSocialLinks.instagram || item.instagram || '').trim(),
+            youtube: String(resolvedSocialLinks.youtube || item.youtube || '').trim(),
+            facebook: String(resolvedSocialLinks.facebook || item.facebook || '').trim(),
+            socialLinks: resolvedSocialLinks,
             isVerified: resolvedVerified,
             musicCover: isAdminItem && !isCustomOrAttachedSong(resolvedSong, item.id)
               ? resolvedAdminAvatar
@@ -1151,10 +1185,23 @@ export const getMastiBaseFeed = async (page = 1, limit = 20, viewerId?: string) 
             social: {
               ...social,
               likes: Number(social.likes ?? item.likesCount ?? item.likes ?? 0),
+              isLiked: (() => {
+                const cleanViewer = String(viewerId || '').trim();
+                if (!cleanViewer || cleanViewer.toLowerCase() === 'guest') return false;
+                if (typeof item.viewerLiked === 'boolean') return item.viewerLiked;
+                const viewerSocial = getUserSocialCache(cleanViewer);
+                const rawId = String(item.id || '').trim();
+                const cleanId = rawId.replace(/^db-/, '');
+                const cached =
+                  viewerSocial?.liked?.[rawId] ??
+                  viewerSocial?.liked?.[cleanId] ??
+                  viewerSocial?.liked?.[`db-${cleanId}`];
+                return typeof cached === 'boolean' ? cached : false;
+              })(),
               comments: Number(social.comments ?? item.commentsCount ?? item.comments ?? 0),
               shares: Number(social.shares ?? item.sharesCount ?? item.shares ?? 0),
               saves: Number(social.saves ?? item.savesCount ?? item.saves ?? 0),
-              isLiked: Boolean(social.isLiked || item.isLiked),
+              views: Number(social.views ?? item.viewsCount ?? item.views ?? 0),
               isBookmarked: Boolean(social.isBookmarked || item.isBookmarked),
               isFollowingCreator: Boolean(social.isFollowingCreator || item.isFollowingCreator),
             },
@@ -1622,21 +1669,24 @@ export const commentOnMastiBaseVideo = async (videoIdOrPayload: any, commentArg?
     localStorage.setItem(`@masti_comments_${mediaId}`, JSON.stringify(deduplicated));
   } catch {}
 
-  // 1. Post to local Express server for immediate persistence
-  try {
-    await fetch('/api/comments', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        videoId: mediaId,
-        userId,
-        userName: newComment.userName,
-        userAvatar: cleanAvatar,
-        comment,
-      }),
-    });
-  } catch (localErr) {
-    console.warn('[Local Comments] Post error:', localErr);
+  // 1. Post to local Express server for immediate persistence (skipUpstream avoids duplicate MastiBase write)
+  if (canUseRelativeApi()) {
+    try {
+      await fetch('/api/comments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-local-mirror': '1' },
+        body: JSON.stringify({
+          videoId: mediaId,
+          userId,
+          userName: newComment.userName,
+          userAvatar: cleanAvatar,
+          comment,
+          skipUpstream: true,
+        }),
+      });
+    } catch (localErr) {
+      console.warn('[Local Comments] Post error:', localErr);
+    }
   }
 
   // 2. Post to upstream MastiBase
@@ -1654,7 +1704,7 @@ export const commentOnMastiBaseVideo = async (videoIdOrPayload: any, commentArg?
     });
     const data = await res.json();
     if (data && data.success) {
-      return data;
+      return normalizeMastiBaseActionResponse(data);
     }
   } catch (err) {
     console.warn('[MastiBase API] Comment sync failed:', err);
@@ -1669,37 +1719,51 @@ export const likeMastiBaseVideo = async (videoIdOrPayload: any, likeArg?: boolea
   const mediaId = rawMediaId.replace(/^db-/, '');
   const rawUserId = String(isObj ? (videoIdOrPayload.userId || videoIdOrPayload.email || '') : (user?.email || user?.userId || user?.accountId || '')).trim();
   const userId = rawUserId.includes('@') ? rawUserId.toLowerCase() : rawUserId;
+  const actorEmail = isObj ? String(videoIdOrPayload.email || '').trim().toLowerCase() : (user?.email ? String(user.email).trim().toLowerCase() : '');
+  const actorUid = isObj ? String(videoIdOrPayload.uid || '').trim() : (user?.uid ? String(user.uid).trim() : '');
+  const actorMastiId = isObj ? String(videoIdOrPayload.mastiBaseUserId || '').trim() : (user?.mastiBaseUserId ? String(user.mastiBaseUserId).trim() : '');
   const rawName = String(isObj ? (videoIdOrPayload.userName || videoIdOrPayload.name || '') : (user?.name || user?.username || '')).trim();
   const userName = rawName || (userId.includes('@') ? userId.split('@')[0] : userId);
   const userAvatar = isObj ? (videoIdOrPayload.userAvatar || videoIdOrPayload.avatarUrl || '') : (user?.profileImage || '');
   const isLike = isObj ? (typeof videoIdOrPayload.like === 'boolean' ? videoIdOrPayload.like : true) : (typeof likeArg === 'boolean' ? likeArg : true);
+  const skipLocalMirror = isObj ? Boolean(videoIdOrPayload.skipLocalMirror) : false;
 
-  if (!userId || !mediaId) {
-    return { success: false, mediaId, videoId: mediaId, isLiked: isLike, fromFallback: true };
+  if (!userId || userId.toLowerCase() === 'guest' || !mediaId) {
+    return { success: false, mediaId, videoId: mediaId, isLiked: false, fromFallback: true };
   }
 
   const updateLocalLikeCache = (likedVal: boolean) => {
-    const cache = getUserSocialCache(userId);
-    cache.liked = cache.liked || {};
-    cache.liked[mediaId] = likedVal;
-    cache.liked[`db-${mediaId}`] = likedVal;
-    if (rawMediaId) cache.liked[rawMediaId] = likedVal;
-    saveUserSocialCache(userId, cache);
+    const cacheKeys = Array.from(new Set([userId, actorEmail, actorUid, actorMastiId].filter(Boolean)));
+    cacheKeys.forEach((ck) => {
+      const cache = getUserSocialCache(ck);
+      cache.liked = cache.liked || {};
+      cache.liked[mediaId] = likedVal;
+      cache.liked[`db-${mediaId}`] = likedVal;
+      if (rawMediaId) cache.liked[rawMediaId] = likedVal;
+      saveUserSocialCache(ck, cache);
+    });
   };
   updateLocalLikeCache(isLike);
 
-  // Sync to local Express server
-  try {
-    fetch('/api/social/like', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        videoId: mediaId,
-        userId,
-        like: isLike,
-      }),
-    }).catch(() => {});
-  } catch {}
+  // Sync to local Express server (skipUpstream prevents double-toggling upstream MastiBase)
+  if (canUseRelativeApi() && !skipLocalMirror) {
+    try {
+      fetch('/api/social/like', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-local-mirror': '1' },
+        body: JSON.stringify({
+          videoId: mediaId,
+          userId,
+          ...(actorEmail ? { email: actorEmail } : {}),
+          ...(actorUid ? { uid: actorUid } : {}),
+          ...(actorMastiId ? { mastiBaseUserId: actorMastiId } : {}),
+          ...(userName ? { userName } : {}),
+          like: isLike,
+          skipUpstream: true,
+        }),
+      }).catch(() => {});
+    } catch {}
+  }
 
   try {
     const res = await fetch(`${API_BASE}/api/v1/social/like`, {
@@ -1735,21 +1799,41 @@ export const likeMastiBaseVideo = async (videoIdOrPayload: any, likeArg?: boolea
 
 export const bookmarkMastiBaseVideo = async (videoIdOrPayload: any, bookmarkArg?: boolean, user?: any) => {
   const isObj = typeof videoIdOrPayload === 'object' && videoIdOrPayload !== null;
-  const mediaId = String(isObj ? (videoIdOrPayload.mediaId || videoIdOrPayload.videoId || videoIdOrPayload.id) : videoIdOrPayload).replace(/^db-/, '');
-  const userId = String(isObj ? (videoIdOrPayload.userId || videoIdOrPayload.email || '') : (user?.email || user?.userId || user?.accountId || '')).trim();
+  const rawMediaId = String(isObj ? (videoIdOrPayload.mediaId || videoIdOrPayload.videoId || videoIdOrPayload.id) : videoIdOrPayload).trim();
+  const mediaId = rawMediaId.replace(/^db-/, '');
+  const rawUserId = String(isObj ? (videoIdOrPayload.userId || videoIdOrPayload.email || '') : (user?.email || user?.userId || user?.accountId || '')).trim();
+  const userId = rawUserId.includes('@') ? rawUserId.toLowerCase() : rawUserId;
   const userName = isObj ? (videoIdOrPayload.userName || videoIdOrPayload.name) : (user?.name || user?.username);
   const userAvatar = isObj ? (videoIdOrPayload.userAvatar || videoIdOrPayload.avatarUrl || '') : (user?.profileImage || '');
   const isBookmark = isObj ? (typeof videoIdOrPayload.bookmark === 'boolean' ? videoIdOrPayload.bookmark : true) : (typeof bookmarkArg === 'boolean' ? bookmarkArg : true);
 
   if (!userId || !mediaId) {
-    return { success: false, mediaId, videoId: mediaId, isBookmarked: isBookmark };
+    return { success: false, mediaId, videoId: mediaId, isBookmarked: isBookmark, fromFallback: true };
   }
 
-  if (userId) {
+  const updateLocalSaveCache = (savedVal: boolean) => {
     const cache = getUserSocialCache(userId);
     cache.saved = cache.saved || {};
-    cache.saved[mediaId] = isBookmark;
+    cache.saved[mediaId] = savedVal;
+    cache.saved[`db-${mediaId}`] = savedVal;
+    if (rawMediaId) cache.saved[rawMediaId] = savedVal;
     saveUserSocialCache(userId, cache);
+  };
+  updateLocalSaveCache(isBookmark);
+
+  if (canUseRelativeApi()) {
+    try {
+      fetch('/api/social/bookmark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-local-mirror': '1' },
+        body: JSON.stringify({
+          videoId: mediaId,
+          userId,
+          bookmark: isBookmark,
+          skipUpstream: true,
+        }),
+      }).catch(() => {});
+    } catch {}
   }
 
   try {
@@ -1766,31 +1850,59 @@ export const bookmarkMastiBaseVideo = async (videoIdOrPayload: any, bookmarkArg?
     });
     const data = await res.json();
     if (data && data.success) {
-      return data;
+      const normalized = normalizeMastiBaseActionResponse(data);
+      const confirmedSaved =
+        typeof normalized.isBookmarked === 'boolean' ? normalized.isBookmarked : isBookmark;
+      updateLocalSaveCache(confirmedSaved);
+      return {
+        ...normalized,
+        mediaId,
+        videoId: mediaId,
+        isBookmarked: confirmedSaved,
+        fromFallback: false,
+      };
     }
   } catch (err) {
     console.warn('[MastiBase API] Bookmark sync failed:', err);
   }
-  return { success: true, mediaId, videoId: mediaId, isBookmarked: isBookmark };
+  return { success: true, mediaId, videoId: mediaId, isBookmarked: isBookmark, fromFallback: true };
 };
 
 export const shareMastiBaseVideo = async (videoIdOrPayload: any, platformArg = 'direct', user?: any) => {
   const isObj = typeof videoIdOrPayload === 'object' && videoIdOrPayload !== null;
-  const mediaId = String(isObj ? (videoIdOrPayload.mediaId || videoIdOrPayload.videoId || videoIdOrPayload.id) : videoIdOrPayload).replace(/^db-/, '');
-  const userId = String(isObj ? (videoIdOrPayload.userId || videoIdOrPayload.email || '') : (user?.email || user?.userId || user?.accountId || '')).trim();
+  const rawMediaId = String(isObj ? (videoIdOrPayload.mediaId || videoIdOrPayload.videoId || videoIdOrPayload.id) : videoIdOrPayload).trim();
+  const mediaId = rawMediaId.replace(/^db-/, '');
+  const rawUserId = String(isObj ? (videoIdOrPayload.userId || videoIdOrPayload.email || '') : (user?.email || user?.userId || user?.accountId || '')).trim();
+  const userId = rawUserId.includes('@') ? rawUserId.toLowerCase() : rawUserId;
   const userName = isObj ? (videoIdOrPayload.userName || videoIdOrPayload.name || '') : (user?.name || user?.username || '');
   const userAvatar = isObj ? (videoIdOrPayload.userAvatar || videoIdOrPayload.avatarUrl || '') : (user?.profileImage || '');
   const platform = isObj ? (videoIdOrPayload.platform || 'direct') : platformArg;
 
-  if (!userId || !mediaId) {
-    return { success: false, mediaId, videoId: mediaId };
+  if (!mediaId) {
+    return { success: false, mediaId: '', videoId: '', fromFallback: true };
   }
 
   if (userId) {
     const cache = getUserSocialCache(userId);
     cache.shares = cache.shares || {};
     cache.shares[mediaId] = (cache.shares[mediaId] || 0) + 1;
+    cache.shares[`db-${mediaId}`] = cache.shares[mediaId];
     saveUserSocialCache(userId, cache);
+  }
+
+  if (canUseRelativeApi()) {
+    try {
+      fetch('/api/social/share', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-local-mirror': '1' },
+        body: JSON.stringify({
+          videoId: mediaId,
+          ...(userId ? { userId } : {}),
+          platform,
+          skipUpstream: true,
+        }),
+      }).catch(() => {});
+    } catch {}
   }
 
   try {
@@ -1799,7 +1911,7 @@ export const shareMastiBaseVideo = async (videoIdOrPayload: any, platformArg = '
       headers: apiHeaders(),
       body: JSON.stringify({
         mediaId,
-        userId,
+        ...(userId ? { userId } : {}),
         ...(userName ? { userName } : {}),
         ...(userAvatar ? { userAvatar } : {}),
         platform,
@@ -1807,12 +1919,76 @@ export const shareMastiBaseVideo = async (videoIdOrPayload: any, platformArg = '
     });
     const data = await res.json();
     if (data && data.success) {
-      return data;
+      const normalized = normalizeMastiBaseActionResponse(data);
+      return {
+        ...normalized,
+        mediaId,
+        videoId: mediaId,
+        fromFallback: false,
+      };
     }
   } catch (err) {
     console.warn('[MastiBase API] Share sync failed:', err);
   }
-  return { success: true, mediaId, videoId: mediaId };
+  return { success: true, mediaId, videoId: mediaId, fromFallback: true };
+};
+
+export const recordMastiBaseView = async (videoIdOrPayload: any, user?: any) => {
+  const isObj = typeof videoIdOrPayload === 'object' && videoIdOrPayload !== null;
+  const rawMediaId = String(
+    isObj
+      ? (videoIdOrPayload.mediaId || videoIdOrPayload.videoId || videoIdOrPayload.id || '')
+      : (videoIdOrPayload ?? ''),
+  ).trim();
+  const mediaId = rawMediaId.replace(/^db-/, '');
+  const rawUserId = String(
+    isObj
+      ? (videoIdOrPayload.userId || videoIdOrPayload.email || '')
+      : (user?.email || user?.userId || user?.accountId || ''),
+  ).trim();
+  const userId = rawUserId.includes('@') ? rawUserId.toLowerCase() : rawUserId;
+
+  if (!mediaId) {
+    return { success: false, mediaId: '', videoId: '', fromFallback: true };
+  }
+
+  if (canUseRelativeApi()) {
+    try {
+      fetch('/api/social/view', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-local-mirror': '1' },
+        body: JSON.stringify({
+          videoId: mediaId,
+          ...(userId ? { userId } : {}),
+          skipUpstream: true,
+        }),
+      }).catch(() => {});
+    } catch {}
+  }
+
+  try {
+    const res = await fetch(`${API_BASE}/api/v1/social/view`, {
+      method: 'POST',
+      headers: apiHeaders(),
+      body: JSON.stringify({
+        mediaId,
+        ...(userId ? { userId } : {}),
+      }),
+    });
+    const data = await res.json();
+    if (data && data.success) {
+      const normalized = normalizeMastiBaseActionResponse(data);
+      return {
+        ...normalized,
+        mediaId,
+        videoId: mediaId,
+        fromFallback: false,
+      };
+    }
+  } catch (err) {
+    console.warn('[MastiBase API] View sync failed:', err);
+  }
+  return { success: true, mediaId, videoId: mediaId, fromFallback: true };
 };
 
 export const deleteMastiBaseVideo = async (
@@ -3568,7 +3744,12 @@ export const getMastiBaseProfile = async (emailOrId: string) => {
         following: normalizedFollowing,
         hasFollowLists,
         likesCount: Number(userObj.totalLikesReceived ?? profileObj.totalLikesReceived ?? rootData.totalLikes ?? data.totalLikes ?? 0),
-        totalUploads: Number(userObj.totalUploads ?? profileObj.totalUploads ?? rootData.totalUploads ?? data.totalUploads ?? 0),
+        commentsCount: Number(userObj.totalCommentsReceived ?? profileObj.totalCommentsReceived ?? rootData.totalComments ?? data.totalComments ?? 0),
+        sharesCount: Number(userObj.totalSharesReceived ?? profileObj.totalSharesReceived ?? rootData.totalShares ?? data.totalShares ?? 0),
+        savesCount: Number(userObj.totalSavesReceived ?? profileObj.totalSavesReceived ?? rootData.totalSaves ?? data.totalSaves ?? 0),
+        viewsCount: Number(userObj.totalViewsReceived ?? profileObj.totalViewsReceived ?? rootData.totalViews ?? data.totalViews ?? 0),
+        postsCount: Number(rootData.postsCount ?? data.postsCount ?? userObj.mediaCount ?? profileObj.mediaCount ?? userObj.totalUploads ?? profileObj.totalUploads ?? rootData.totalUploads ?? data.totalUploads ?? 0),
+        totalUploads: Number(userObj.totalUploads ?? profileObj.totalUploads ?? userObj.mediaCount ?? profileObj.mediaCount ?? rootData.totalUploads ?? data.totalUploads ?? 0),
         likedMediaIds: Array.isArray(data.likedMediaIds)
           ? data.likedMediaIds.map((v: any) => String(v || '').trim()).filter(Boolean)
           : Array.isArray(rootData.likedMediaIds)
@@ -3811,11 +3992,15 @@ export const syncMastiBaseUser = async (profileData: {
         firebaseUid: profileData.firebaseUid,
         email,
         name: mastiBashUserLabel,
+        displayName: displayName || mastiBashUserLabel,
         username: cleanHandle || (email ? email.split('@')[0] : undefined),
         bio: profileData.bio ?? '',
       };
       if (validRemoteAvatar) {
         loginPayload.avatarUrl = validRemoteAvatar;
+      }
+      if (profileData.socialLinks && typeof profileData.socialLinks === 'object') {
+        loginPayload.socialLinks = profileData.socialLinks;
       }
       const res = await fetch(`${API_BASE}/api/auth/firebase-login`, {
         method: 'POST',
@@ -3845,6 +4030,7 @@ export const syncMastiBaseUser = async (profileData: {
         firebaseUid: profileData.firebaseUid || undefined,
         userName: mastiBashUserLabel,
         name: mastiBashUserLabel,
+        displayName: displayName || mastiBashUserLabel,
         username: !isGenericHandle ? cleanHandle : undefined,
         bio: profileData.bio ?? '',
       };
@@ -3868,9 +4054,13 @@ export const syncMastiBaseUser = async (profileData: {
             email,
             firebaseUid: profileData.firebaseUid || undefined,
             name: mastiBashUserLabel,
+            displayName: displayName || mastiBashUserLabel,
             username: !isGenericHandle ? cleanHandle : undefined,
             userName: mastiBashUserLabel,
             bio: profileData.bio ?? '',
+            ...(profileData.socialLinks && typeof profileData.socialLinks === 'object'
+              ? { socialLinks: profileData.socialLinks }
+              : {}),
             ...(validRemoteAvatar ? { avatarUrl: validRemoteAvatar, userAvatar: validRemoteAvatar } : {}),
           }
         : null;
@@ -5284,6 +5474,7 @@ export default {
   likeMastiBaseVideo,
   bookmarkMastiBaseVideo,
   shareMastiBaseVideo,
+  recordMastiBaseView,
   deleteMastiBaseVideo,
   getMastiBaseBookmarks,
   getMastiBaseAdsConfig,
